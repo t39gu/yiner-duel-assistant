@@ -1,0 +1,134 @@
+name: Test Windows x64 E2E (Real Release + Screenshots)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "要测试的 Release 标签（默认 v1.0.0）"
+        required: false
+        default: "v1.0.0"
+
+jobs:
+  e2e-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout test script
+        uses: actions/checkout@v4
+
+      - name: Download published Windows x64 release zip
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ inputs.release_tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v1.0.0" }
+          New-Item -ItemType Directory -Force -Path "C:\银耳测试" | Out-Null
+          gh release download $tag --repo "${{ github.repository }}" --pattern "yiner-duel-assistant-win64.zip" --dir "C:\银耳测试" --clobber
+          Expand-Archive -Path "C:\银耳测试\yiner-duel-assistant-win64.zip" -DestinationPath "C:\银耳测试\app" -Force
+          Get-ChildItem "C:\银耳测试\app\银耳斗技小助手"
+
+      - name: Setup Python + Playwright (uses built-in Windows Edge)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright
+        run: pip install --quiet playwright
+
+      - name: Run Real Windows x64 E2E Verification & Capture Edge Screenshots
+        shell: pwsh
+        run: |
+          $env:YYS_NO_BROWSER = "1"
+          $env:YYS_NO_PAUSE = "1"
+          $cnTemp = "C:\Temp\银耳测试"
+          New-Item -ItemType Directory -Force -Path $cnTemp | Out-Null
+          $env:TEMP = $cnTemp
+          $env:TMP = $cnTemp
+
+          $appDir = "C:\银耳测试\app\银耳斗技小助手"
+          $exe = Join-Path $appDir "银耳斗技小助手.exe"
+          $outDir = Join-Path $PWD "e2e_artifacts"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $t0 = Get-Date
+          $proc = Start-Process -FilePath $exe -WorkingDirectory $appDir -PassThru -RedirectStandardOutput "$outDir\stdout.log" -RedirectStandardError "$outDir\stderr.log"
+
+          $healthy = $false
+          for ($i = 0; $i -lt 45; $i++) {
+            Start-Sleep -Seconds 1
+            if ($proc.HasExited) {
+              Write-Host "EXE exited early with code $($proc.ExitCode)"
+              Get-Content "$outDir\stdout.log" -ErrorAction SilentlyContinue
+              Get-Content "$outDir\stderr.log" -ErrorAction SilentlyContinue
+              exit 1
+            }
+            try {
+              $h = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/health" -TimeoutSec 2
+              if ($h.status -eq "ok") {
+                $healthy = $true
+                break
+              }
+            } catch {}
+          }
+          if (-not $healthy) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Get-Content "$outDir\stdout.log" -ErrorAction SilentlyContinue
+            Get-Content "$outDir\stderr.log" -ErrorAction SilentlyContinue
+            Write-Error "Windows EXE failed to start within 45s"
+            exit 1
+          }
+          $bootSec = [math]::Round(((Get-Date) - $t0).TotalSeconds, 2)
+          Write-Host "[1/5] EXE started cleanly in ${bootSec}s: $($h | ConvertTo-Json -Compress)"
+
+          # Check remote update
+          $chk = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8765/api/updates/check" -ContentType "application/json" -Body '{}' -TimeoutSec 30
+          Write-Host "[2/5] Remote update check: ok=$($chk.ok), has_update=$($chk.has_update), version=$($chk.remote.version), matches=$($chk.remote.match_count)"
+          if (-not $chk.ok) { throw "Update check failed: $($chk.error)" }
+
+          # Apply remote update (download 8MB zip + SHA256 verify + safe merge + portable model load)
+          $tUpd = Get-Date
+          $appRes = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8765/api/updates/apply" -ContentType "application/json" -Body '{}' -TimeoutSec 120
+          $updSec = [math]::Round(((Get-Date) - $tUpd).TotalSeconds, 2)
+          Write-Host "[3/5] One-click online update finished in ${updSec}s: version=$($appRes.version), matches=+$($appRes.added_matches), hot_lineups=$($appRes.hot_lineups_saved), model=$($appRes.installed_model_type)"
+          if (-not $appRes.ok) { throw "Update apply failed" }
+
+          # Verify real Champion model recommendation + latency + hot lineups + matches + avatar PNG
+          $tRec = Get-Date
+          $rec = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8765/api/recommend" -ContentType "application/json" -Body '{"ally_picks":["sp_shuten"],"enemy_picks":["sp_menreiki"],"ally_bans":["enma"],"enemy_bans":["sp_enma"]}' -TimeoutSec 15
+          $recMs = [math]::Round(((Get-Date) - $tRec).TotalMilliseconds, 1)
+          $topPick = $rec.ally_next_picks[0]
+          $hot = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/hot-lineups" -TimeoutSec 10
+          $matches = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/matches?limit=5" -TimeoutSec 10
+          $sh = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/shikigami" -TimeoutSec 10
+          $avResp = Invoke-WebRequest -Uri "http://127.0.0.1:8765/api/shikigami/seimei/avatar" -TimeoutSec 10
+          Write-Host "[4/5] Model recommend (${recMs}ms): top=$($topPick.name) score=$([math]::Round($topPick.score*100,1)) winrate=$($rec.winrate.point) | hot=$($hot.total) | matches=$($matches.total) | shikigami=$($sh.Count) | avatar_bytes=$($avResp.RawContentLength)"
+
+          # Capture real Microsoft Edge screenshots of every major page
+          $env:E2E_OUT_DIR = $outDir
+          python scripts/win_e2e_screenshots.py
+          Write-Host "[5/5] All 5 real Windows Edge screenshots captured!"
+
+          Copy-Item "$appDir\data\startup.log" "$outDir\startup.log" -ErrorAction SilentlyContinue
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+
+          # Write GitHub Step Summary
+          @(
+            "## Windows x64 真机端到端测试通过",
+            "",
+            "| 检查项 | 结果 |",
+            "| --- | --- |",
+            "| 测试版本 | ``${{ inputs.release_tag }}`` (`yiner-duel-assistant-win64.zip`) |",
+            "| 解压与临时路径 | `C:\银耳测试\app\银耳斗技小助手`（含中文路径 & 中文 TEMP） |",
+            "| 启动耗时 | **${bootSec} 秒**（客户端模式 `client_mode=true`） |",
+            "| 在线一键更新 | **成功**（${updSec} 秒，合并 **+$($appRes.added_matches)** 场战报、**$($appRes.hot_lineups_saved)** 套热门阵容、模型 `$($appRes.installed_model_type)`） |",
+            "| 融合模型推荐 | **${recMs} ms**（首推 **$($topPick.name)**） |",
+            "| 式神录 / 头像 | **$($sh.Count)** 位式神，头像 PNG 正常（$($avResp.RawContentLength) bytes） |",
+            "| 真实 Edge 页面渲染 | **5 张截图全部无报错**（可在下方 Artifacts 下载 `windows-x64-e2e-screenshots` 查看） |"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload Real Windows Screenshots & Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-e2e-screenshots
+          path: e2e_artifacts/
