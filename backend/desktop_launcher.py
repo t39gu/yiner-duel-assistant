@@ -5,6 +5,7 @@ and automatically opens the web UI in the user's default browser.
 """
 from __future__ import annotations
 
+import ctypes
 import multiprocessing
 import os
 import sys
@@ -14,6 +15,33 @@ import traceback
 import urllib.request
 import webbrowser
 from pathlib import Path
+
+
+def _configure_console_utf8() -> None:
+    """Prevent UnicodeEncodeError (cp1252) on English/non-UTF8 Windows consoles."""
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    if os.name == "nt":
+        try:
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+            ctypes.windll.kernel32.SetConsoleCP(65001)
+        except Exception:
+            pass
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _safe_print(msg: str) -> None:
+    try:
+        print(msg, flush=True)
+    except Exception:
+        try:
+            print(msg.encode("ascii", "replace").decode("ascii"), flush=True)
+        except Exception:
+            pass
 
 
 def _write_crash_log(tb_text: str) -> Path:
@@ -42,6 +70,7 @@ def _open_browser_when_ready(url: str) -> None:
 
 def main() -> None:
     multiprocessing.freeze_support()
+    _configure_console_utf8()
     try:
         # Default to clean client mode when launched as a frozen Windows executable
         if getattr(sys, "frozen", False) and "YYS_CLIENT_MODE" not in os.environ:
@@ -55,11 +84,11 @@ def main() -> None:
             settings.client_mode = True
 
         url = f"http://{settings.host}:{settings.port}"
-        print("==============================================", flush=True)
-        print("  银耳斗技小助手 已启动", flush=True)
-        print(f"  本地地址: {url}", flush=True)
-        print("  请保持此窗口开启，关闭窗口即退出助手。", flush=True)
-        print("==============================================", flush=True)
+        _safe_print("==============================================")
+        _safe_print("  银耳斗技小助手 已启动")
+        _safe_print(f"  本地地址: {url}")
+        _safe_print("  请保持此窗口开启，关闭窗口即退出助手。")
+        _safe_print("==============================================")
 
         if os.environ.get("YYS_NO_BROWSER") != "1":
             threading.Thread(target=_open_browser_when_ready, args=(url,), daemon=True).start()
@@ -69,12 +98,12 @@ def main() -> None:
     except BaseException:
         tb_text = traceback.format_exc()
         log_path = _write_crash_log(tb_text)
-        print("\n[启动失败] 银耳斗技小助手遇到异常：", flush=True)
-        print(tb_text, flush=True)
-        print(f"错误日志已保存至：{log_path}", flush=True)
+        _safe_print("\n[启动失败] 银耳斗技小助手遇到异常：")
+        _safe_print(tb_text)
+        _safe_print(f"错误日志已保存至：{log_path}")
         if os.environ.get("YYS_NO_PAUSE") != "1" and sys.stdin and sys.stdin.isatty():
             try:
-                input("\n按回车键关闭窗口...")
+                input("\nPress Enter to exit / 按回车键关闭窗口...")
             except Exception:
                 pass
         sys.exit(1)
