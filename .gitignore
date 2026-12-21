@@ -1,0 +1,27 @@
+# Python & Virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Frontend & Packaging outputs
+frontend/node_modules/
+frontend/dist/
+dist/
+build/
+*.zip
+
+# Local runtime DB, raw screenshots, trained weights & release artifacts (distributed via GitHub Releases, not Git history)
+data/yiner_duel.db*
+data/yys_duel.db*
+data/raw_dumps/
+data/models/
+data/releases/
+data/icons_skins/
+data/vision_ocr
+data/vision_ocr.swift
+
+# OS files
+.DS_Store
+Thumbs.db

@@ -1,0 +1,75 @@
+name: Build Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      github_repo:
+        description: "默认写入客户端的更新源 GitHub 仓库（留空则自动使用当前仓库）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build Frontend SPA
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Windows Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r packaging/requirements-windows.txt
+
+      - name: Build Windows Standalone Executable (PyInstaller)
+        run: |
+          pyinstaller --noconfirm --clean packaging/yiner_duel_win.spec
+
+      - name: Prepare green distribution folder (icons + initial config)
+        shell: pwsh
+        run: |
+          $distDir = "dist\银耳斗技小助手"
+          New-Item -ItemType Directory -Force -Path "$distDir\data\icons" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$distDir\data\icons_battle" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$distDir\data\models" | Out-Null
+          if (Test-Path "data\icons") {
+            Copy-Item "data\icons\*.png" "$distDir\data\icons\" -Force -ErrorAction SilentlyContinue
+          }
+          if (Test-Path "data\icons_battle") {
+            Copy-Item "data\icons_battle\*.png" "$distDir\data\icons_battle\" -Force -ErrorAction SilentlyContinue
+          }
+          Copy-Item "packaging\README-WINDOWS.md" "$distDir\使用说明.txt" -Force
+          Compress-Archive -Path "$distDir" -DestinationPath "银耳斗技小助手-win64.zip" -Force
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yiner-duel-assistant-win64
+          path: 银耳斗技小助手-win64.zip
+
+      - name: Attach to GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: 银耳斗技小助手-win64.zip
