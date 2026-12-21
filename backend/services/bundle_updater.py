@@ -596,11 +596,11 @@ def apply_remote_update(db: Session, manifest_url_override: Optional[str] = None
     bundle_url = str(manifest.get("bundle_url") or "").strip()
     if not bundle_url:
         return {"ok": False, "error": "远端 manifest.json 缺少 bundle_url"}
+    manifest_url, mirror_prefix = resolve_manifest_url(db, manifest_url_override)
     if not bundle_url.startswith("http://") and not bundle_url.startswith("https://"):
-        # Resolve relative filename next to manifest.json
-        base = chk["used_url"].rsplit("/", 1)[0]
+        # Resolve relative filename against the canonical manifest URL so mirror fallback stays intact
+        base = (manifest_url or chk["used_url"]).rsplit("/", 1)[0]
         bundle_url = f"{base}/{bundle_url}"
-    _, mirror_prefix = resolve_manifest_url(db, manifest_url_override)
     raw_zip, used_bundle_url = _fetch_bytes_with_fallback(
         _build_candidate_urls(bundle_url, mirror_prefix), timeout=90.0
     )

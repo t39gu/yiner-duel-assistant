@@ -39,6 +39,7 @@ from backend.config import ICONS_BATTLE_DIR, ICONS_DIR, ICONS_SKINS_DIR, RAW_DUM
 from backend.db.database import SessionLocal
 from backend.db.models import DraftAction, Match, MatchPlayer, Shikigami, local_now
 from backend.services.dashen_sync import sync_manager
+from backend.services.image_io import cv_imread_unicode, cv_imwrite_unicode
 from backend.services.settings_service import get_setting
 from backend.services.stats_engine import recompute_stats_daily
 
@@ -278,7 +279,7 @@ def read_vertical_nameplate(
     horiz = np.hstack([pad_side] + char_crops + [pad_side])
     horiz = cv2.copyMakeBorder(horiz, 28, 28, 0, 0, cv2.BORDER_CONSTANT, value=(232, 236, 240))
     tmp_path = str(RAW_DUMPS_DIR / f"_live_nameplate_{side}.png")
-    cv2.imwrite(tmp_path, horiz)
+    cv_imwrite_unicode(tmp_path, horiz)
 
     boxes = extract_ocr_boxes_from_png(tmp_path, horiz.shape[1], horiz.shape[0], fast=False)
     boxes.sort(key=lambda b: b["x1"])
@@ -387,7 +388,7 @@ class IconTemplateMatcher:
                 sid = p.stem
                 if sid.startswith("_") or sid in ONMYOJI_STATIC_IDS:
                     continue
-                img = cv2.imread(str(p))
+                img = cv_imread_unicode(p)
                 if img is None:
                     continue
                 h, w = img.shape[:2]
@@ -402,7 +403,7 @@ class IconTemplateMatcher:
                 sid = p.stem
                 if sid.startswith("_"):
                     continue
-                img = cv2.imread(str(p))
+                img = cv_imread_unicode(p)
                 if img is None:
                     continue
                 h, w = img.shape[:2]
@@ -417,7 +418,7 @@ class IconTemplateMatcher:
                 sid = p.stem.split("__", 1)[0]
                 if not sid or sid.startswith("_"):
                     continue
-                img = cv2.imread(str(p))
+                img = cv_imread_unicode(p)
                 if img is None:
                     continue
                 h, w = img.shape[:2]
@@ -451,7 +452,7 @@ class IconTemplateMatcher:
         sig = hashlib.md5(resized.tobytes()).hexdigest()[:8]
         out_path = ICONS_SKINS_DIR / f"{shikigami_id}__{prefix}_{sig}.png"
         if not out_path.exists():
-            cv2.imwrite(str(out_path), resized)
+            cv_imwrite_unicode(out_path, resized)
             self.reload_templates()
         return out_path
 
@@ -701,7 +702,7 @@ class LiveRecognitionEngine:
             for oid in self.ONMYOJI_IDS_ORDERED:
                 p = ICONS_DIR / f"{oid}.png"
                 if p.exists():
-                    im = cv2.imread(str(p))
+                    im = cv_imread_unicode(p)
                     if im is not None and im.size > 0:
                         self._onmyoji_ref_feats[oid] = self._onmyoji_fg_feat(im, is_podium=False)
         return self._onmyoji_ref_feats
@@ -1180,7 +1181,7 @@ class LiveRecognitionEngine:
                 small = cv2.resize(bgr, (960, sh), interpolation=cv2.INTER_AREA)
             else:
                 small = bgr
-            cv2.imwrite(tmp_path, small)
+            cv_imwrite_unicode(tmp_path, small)
             boxes = extract_ocr_boxes_from_png(tmp_path, small.shape[1], small.shape[0], fast=False)
             self._last_ocr_text = " ".join(b["text"] for b in boxes)
             self._last_ocr_ts = now_t
@@ -1469,7 +1470,7 @@ class LiveRecognitionEngine:
                         if is_onmyoji_turn and onm_y_top is not None and onm_rects is not None:
                             if not self._turn6_debug_saved:
                                 try:
-                                    cv2.imwrite(str(RAW_DUMPS_DIR / "_live_turn6_debug.png"), bgr)
+                                    cv_imwrite_unicode(RAW_DUMPS_DIR / "_live_turn6_debug.png", bgr)
                                     self._turn6_debug_saved = True
                                 except Exception:
                                     pass

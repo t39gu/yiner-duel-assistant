@@ -8,7 +8,10 @@
 from __future__ import annotations
 
 from typing import Any, Optional
-import httpx
+try:
+    import httpx
+except ImportError:
+    httpx = None  # type: ignore[assignment]
 from sqlalchemy.orm import Session
 
 from backend.services.settings_service import get_all_settings

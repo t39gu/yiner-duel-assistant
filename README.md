@@ -20,7 +20,7 @@
 无需安装任何额外软件，下载解压即可直接运行：
 
 1. **下载安装包**  
-   点击本页面右侧的 **Releases**（或直接打开 [最新版下载页](https://github.com/t39gu/yiner-duel-assistant/releases/latest)），下载 **`银耳斗技小助手-win64.zip`**。
+   点击本页面右侧的 **Releases**（或直接打开 [最新版下载页](https://github.com/t39gu/yiner-duel-assistant/releases/latest)），下载 **`yiner-duel-assistant-win64.zip`**。
 2. **解压文件**  
    将压缩包解压到任意文件夹（例如 `D:\银耳斗技小助手`）。
 3. **打开模拟器并启动助手**  

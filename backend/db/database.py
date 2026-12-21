@@ -15,7 +15,7 @@ class Base(DeclarativeBase):
 
 
 def _build_engine(db_url: str | None = None):
-    url = db_url or f"sqlite:///{settings.db_path}"
+    url = db_url or f"sqlite:///{settings.db_path.as_posix()}"
     eng = create_engine(
         url,
         connect_args={"check_same_thread": False, "timeout": 30},

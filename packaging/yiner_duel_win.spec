@@ -21,10 +21,11 @@ hiddenimports = [
     "uvicorn.lifespan",
     "uvicorn.lifespan.on",
     "sqlalchemy.dialects.sqlite",
-    "pypinyin",
+    "httpx",
+    "anyio",
 ]
 
-for pkg in ("rapidocr_onnxruntime", "lightgbm", "onnxruntime"):
+for pkg in ("rapidocr_onnxruntime", "lightgbm", "onnxruntime", "pypinyin"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

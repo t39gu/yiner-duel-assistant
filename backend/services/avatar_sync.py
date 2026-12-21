@@ -40,6 +40,7 @@ from backend.services.dashen_sync import (
     build_shikigami_lookup,
     sync_manager,
 )
+from backend.services.image_io import cv_imread_unicode, cv_imwrite_unicode
 from backend.services.recognition import recognition_engine
 from backend.services.settings_service import get_all_settings
 
@@ -203,7 +204,10 @@ def _extract_ocr_boxes_rapidocr(png_path: str, img_w: int, img_h: int) -> list[d
     if not engine:
         return []
     try:
-        result, _ = engine(png_path)
+        img = cv_imread_unicode(png_path)
+        if img is None:
+            return []
+        result, _ = engine(img)
         if not result:
             return []
         boxes: list[dict[str, Any]] = []
@@ -504,7 +508,7 @@ def extract_avatars_from_catalog_page(
         if crop is None:
             continue
 
-        cv2.imwrite(str(out_path), crop)
+        cv_imwrite_unicode(out_path, crop)
         sh = db.get(Shikigami, sid)
         if sh:
             sh.icon_path = str(out_path)
@@ -552,7 +556,7 @@ def crop_avatars_from_catalog_image(
         crop = bgr[ay1:ay2, ax1:ax2]
         if float(np.std(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY))) < 15.0:
             continue
-        cv2.imwrite(str(out_path), cv2.resize(crop, (128, 128), interpolation=cv2.INTER_AREA))
+        cv_imwrite_unicode(out_path, cv2.resize(crop, (128, 128), interpolation=cv2.INTER_AREA))
         saved_ids.append(sid)
     return saved_ids
 
