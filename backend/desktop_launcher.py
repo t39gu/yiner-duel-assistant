@@ -5,21 +5,35 @@ and automatically opens the web UI in the user's default browser.
 """
 from __future__ import annotations
 
+import os
+
+# Prevent OpenBLAS / OpenMP thread-pool deadlocks on Windows ARM64 (UTM Prism) and low-core VMs
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+
 import ctypes
 import multiprocessing
-import os
 import sys
 import threading
 import time
 import traceback
 import urllib.request
 import webbrowser
+from datetime import datetime
 from pathlib import Path
+
+
+def _base_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
 
 
 def _configure_console_utf8() -> None:
     """Prevent UnicodeEncodeError (cp1252) on English/non-UTF8 Windows consoles."""
-    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
     if os.name == "nt":
         try:
             ctypes.windll.kernel32.SetConsoleOutputCP(65001)
@@ -44,9 +58,20 @@ def _safe_print(msg: str) -> None:
             pass
 
 
+def _log_step(msg: str) -> None:
+    _safe_print(msg)
+    try:
+        log_dir = _base_dir() / "data"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with (log_dir / "startup.log").open("a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {msg}\n")
+    except Exception:
+        pass
+
+
 def _write_crash_log(tb_text: str) -> Path:
-    base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
-    log_dir = base / "data"
+    log_dir = _base_dir() / "data"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / "crash.log"
     try:
@@ -57,12 +82,16 @@ def _write_crash_log(tb_text: str) -> Path:
 
 
 def _open_browser_when_ready(url: str) -> None:
+    # Bypass system HTTP proxies (e.g. Clash/VPN) when probing local loopback 127.0.0.1
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     health_url = f"{url}/api/health"
-    for _ in range(90):
+    for _ in range(180):
         try:
-            with urllib.request.urlopen(health_url, timeout=1.5) as resp:
+            with opener.open(health_url, timeout=1.5) as resp:
                 if resp.status == 200:
-                    webbrowser.open(url)
+                    _log_step(f"[4/4] 服务已就绪！正在打开浏览器：{url}")
+                    if os.environ.get("YYS_NO_BROWSER") != "1":
+                        webbrowser.open(url)
                     return
         except Exception:
             time.sleep(0.35)
@@ -71,36 +100,47 @@ def _open_browser_when_ready(url: str) -> None:
 def main() -> None:
     multiprocessing.freeze_support()
     _configure_console_utf8()
+
+    try:
+        log_dir = _base_dir() / "data"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "startup.log").write_text("", encoding="utf-8")
+    except Exception:
+        pass
+
+    _log_step("==============================================")
+    _log_step("  银耳斗技小助手 正在启动，请稍候...")
+    _log_step("  (首次启动可能需要几秒钟，请勿关闭此窗口)")
+    _log_step("==============================================")
+
     try:
         # Default to clean client mode when launched as a frozen Windows executable
         if getattr(sys, "frozen", False) and "YYS_CLIENT_MODE" not in os.environ:
             os.environ["YYS_CLIENT_MODE"] = "1"
 
+        _log_step("[1/4] 正在加载本地服务组件...")
         import uvicorn
         from backend.config import settings
-        from backend.main import app
 
         if getattr(sys, "frozen", False) and os.environ.get("YYS_CLIENT_MODE") == "1":
             settings.client_mode = True
 
-        url = f"http://{settings.host}:{settings.port}"
-        _safe_print("==============================================")
-        _safe_print("  银耳斗技小助手 已启动")
-        _safe_print(f"  本地地址: {url}")
-        _safe_print("  请保持此窗口开启，关闭窗口即退出助手。")
-        _safe_print("==============================================")
+        _log_step("[2/4] 正在初始化应用模块...")
+        from backend.main import app
 
-        if os.environ.get("YYS_NO_BROWSER") != "1":
-            threading.Thread(target=_open_browser_when_ready, args=(url,), daemon=True).start()
+        url = f"http://{settings.host}:{settings.port}"
+        _log_step(f"[3/4] 正在启动本地服务：{url}")
+
+        threading.Thread(target=_open_browser_when_ready, args=(url,), daemon=True).start()
         uvicorn.run(app, host=settings.host, port=settings.port, log_level="warning")
     except KeyboardInterrupt:
         pass
     except BaseException:
         tb_text = traceback.format_exc()
         log_path = _write_crash_log(tb_text)
-        _safe_print("\n[启动失败] 银耳斗技小助手遇到异常：")
+        _log_step("\n[启动失败] 银耳斗技小助手遇到异常：")
         _safe_print(tb_text)
-        _safe_print(f"错误日志已保存至：{log_path}")
+        _log_step(f"错误日志已保存至：{log_path}")
         if os.environ.get("YYS_NO_PAUSE") != "1" and sys.stdin and sys.stdin.isatty():
             try:
                 input("\nPress Enter to exit / 按回车键关闭窗口...")

@@ -30,11 +30,6 @@ from typing import Any, Optional
 
 import joblib
 import numpy as np
-from scipy import sparse
-from scipy.optimize import minimize_scalar
-from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import brier_score_loss, log_loss
 from sqlalchemy.orm import Session, joinedload
 
 from backend.config import MODELS_DIR
@@ -42,12 +37,25 @@ from backend.db.database import SessionLocal
 from backend.db.models import Match, MatchPlayer, ModelVersion, Shikigami, local_now, to_local_iso
 from backend.services.stats_engine import bayesian_winrate, recompute_stats_daily, wilson_interval
 
-try:
-    import lightgbm as lgb
+import importlib.util as _importlib_util
 
-    HAS_LIGHTGBM = True
-except Exception:
-    HAS_LIGHTGBM = False
+HAS_LIGHTGBM = _importlib_util.find_spec("lightgbm") is not None
+_LGB_LOADED = False
+_LGB_MOD: Any = None
+
+
+def _get_lgb() -> Any:
+    """Lazy-import LightGBM so startup never blocks on native OpenMP DLL init."""
+    global _LGB_LOADED, _LGB_MOD
+    if not _LGB_LOADED:
+        try:
+            import lightgbm as _lgb
+
+            _LGB_MOD = _lgb
+        except Exception:
+            _LGB_MOD = None
+        _LGB_LOADED = True
+    return _LGB_MOD
 
 
 TIME_DECAY_HALF_LIFE_DAYS = 21.0
@@ -127,7 +135,9 @@ def bootstrap_brier_diff_ci(
     """Return (mean_improvement, ci_low, ci_high) where improvement = brier_old - brier_new."""
     n = len(y_true)
     if n < 5:
-        diff = float(brier_score_loss(y_true, prob_old) - brier_score_loss(y_true, prob_new)) if n > 0 else 0.0
+        if n == 0:
+            return 0.0, 0.0, 0.0
+        diff = float(np.mean((y_true - prob_old) ** 2) - np.mean((y_true - prob_new) ** 2))
         return diff, diff, diff
     rng = np.random.default_rng(seed)
     diffs = np.empty(n_resamples, dtype=np.float64)
@@ -147,6 +157,8 @@ def _fit_temperature(y_true: np.ndarray, logits: np.ndarray) -> float:
     def _obj(temp: float) -> float:
         p = np.clip(_sigmoid(logits / temp), 1e-5, 1.0 - 1e-5)
         return float(-np.mean(y_true * np.log(p) + (1.0 - y_true) * np.log(1.0 - p)))
+
+    from scipy.optimize import minimize_scalar
 
     res = minimize_scalar(_obj, bounds=(0.35, 5.0), method="bounded")
     return float(res.x) if res.success else 1.0
@@ -281,7 +293,7 @@ class SymmetricBilinearFM:
         self.M = (rng.normal(0.0, 0.04, size=(dim, dim))).astype(np.float32)
         self.temperature: float = 1.0
 
-    def _forward_logits(self, Xa: sparse.csr_matrix, Xe: sparse.csr_matrix) -> np.ndarray:
+    def _forward_logits(self, Xa: Any, Xe: Any) -> np.ndarray:
         z_main = np.asarray((Xa - Xe) @ self.b).ravel()
 
         AU = Xa @ self.U
@@ -299,8 +311,8 @@ class SymmetricBilinearFM:
 
     def fit(
         self,
-        Xa: sparse.csr_matrix,
-        Xe: sparse.csr_matrix,
+        Xa: Any,
+        Xe: Any,
         y: np.ndarray,
         sample_weight: Optional[np.ndarray] = None,
     ) -> "SymmetricBilinearFM":
@@ -386,10 +398,10 @@ class SymmetricBilinearFM:
 
         return self
 
-    def predict_logits(self, Xa: sparse.csr_matrix, Xe: sparse.csr_matrix) -> np.ndarray:
+    def predict_logits(self, Xa: Any, Xe: Any) -> np.ndarray:
         return self._forward_logits(Xa, Xe) / max(0.25, self.temperature)
 
-    def predict_proba(self, Xa: sparse.csr_matrix, Xe: sparse.csr_matrix) -> np.ndarray:
+    def predict_proba(self, Xa: Any, Xe: Any) -> np.ndarray:
         return np.clip(_sigmoid(self.predict_logits(Xa, Xe)), 0.02, 0.98)
 
 
@@ -501,9 +513,10 @@ class PortableLGBMEstimator:
 
     def _get_booster(self) -> Any:
         if self._booster is None:
-            if not HAS_LIGHTGBM:
+            lgb_mod = _get_lgb()
+            if lgb_mod is None:
                 raise RuntimeError("LightGBM 未安装，无法加载树模型")
-            self._booster = lgb.Booster(model_str=self.model_str)
+            self._booster = lgb_mod.Booster(model_str=self.model_str)
         return self._booster
 
     def __getstate__(self) -> dict[str, Any]:
@@ -557,7 +570,9 @@ class DraftModelBundle:
 
     def _encode_sparse_sides(
         self, samples: list[tuple[list[str], list[str]]]
-    ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
+    ) -> tuple[Any, Any]:
+        from scipy import sparse
+
         n = len(samples)
         v = len(self.vocab)
         ra: list[int] = []
@@ -581,7 +596,9 @@ class DraftModelBundle:
 
     def _encode_lgb_matrix(
         self, samples: list[tuple[list[str], list[str]]], stars: Optional[np.ndarray] = None
-    ) -> sparse.csr_matrix:
+    ) -> Any:
+        from scipy import sparse
+
         Xa, Xe = self._encode_sparse_sides(samples)
         X_diff = Xa - Xe
         st = np.full(len(samples), 100.0, dtype=np.float32) if stars is None else stars.astype(np.float32)
@@ -598,8 +615,12 @@ class DraftModelBundle:
 
         if self.model_type == "fm_lgbm_ensemble" and self.fm_bundle is not None and self.lgb_bundle is not None:
             lf = self.fm_bundle.predict_logits(samples, stars=stars)
-            ll = self.lgb_bundle.predict_logits(samples, stars=stars)
-            return (self.blend_alpha * lf + (1.0 - self.blend_alpha) * ll) / max(0.25, self.temperature)
+            try:
+                ll = self.lgb_bundle.predict_logits(samples, stars=stars)
+                blended = self.blend_alpha * lf + (1.0 - self.blend_alpha) * ll
+            except Exception:
+                blended = lf
+            return blended / max(0.25, self.temperature)
 
         if self.model_type == "symmetric_fm":
             Xa, Xe = self._encode_sparse_sides(samples)
@@ -616,11 +637,12 @@ class DraftModelBundle:
             rev_samples = [(e, a) for (a, e) in samples]
             st_both = None if stars is None else np.concatenate([stars, stars])
             X_both = self._encode_lgb_matrix(samples + rev_samples, stars=st_both)
-            if isinstance(self.estimator, HistGradientBoostingClassifier):
+            est_cls_name = type(self.estimator).__name__
+            if est_cls_name == "HistGradientBoostingClassifier":
                 p_both = self.estimator.predict_proba(X_both.toarray())[:, 1]
             elif isinstance(self.estimator, PortableLGBMEstimator):
                 p_both = self.estimator.predict_proba(X_both, num_threads=1 if n < 512 else None)[:, 1]
-            elif HAS_LIGHTGBM and isinstance(self.estimator, lgb.LGBMClassifier) and n < 512:
+            elif est_cls_name == "LGBMClassifier" and n < 512:
                 # Single-threaded LightGBM avoids OpenMP thread-pool wakeup jitter on real-time micro-batches
                 p_both = self.estimator.predict_proba(X_both, num_threads=1)[:, 1]
             else:
@@ -792,8 +814,9 @@ def _fit_candidate(
         n_leaves = 15 if n_orig < 500 else (31 if n_orig <= 20_000 else 63)
         min_child = max(10, min(50, len(aug_y) // 100))
 
-        if HAS_LIGHTGBM:
-            est: Any = lgb.LGBMClassifier(
+        lgb_mod = _get_lgb()
+        if lgb_mod is not None:
+            est: Any = lgb_mod.LGBMClassifier(
                 n_estimators=n_est,
                 max_depth=5 if n_orig < 500 else 6,
                 num_leaves=n_leaves,
@@ -809,6 +832,8 @@ def _fit_candidate(
                 verbose=-1,
             )
         else:
+            from sklearn.ensemble import HistGradientBoostingClassifier
+
             est = HistGradientBoostingClassifier(
                 max_iter=n_est,
                 max_leaf_nodes=n_leaves,
@@ -829,7 +854,7 @@ def _fit_candidate(
             n_train_matches=n_orig,
         )
         X_mat = bundle._encode_lgb_matrix(aug_s, stars=aug_st)
-        if isinstance(est, HistGradientBoostingClassifier):
+        if type(est).__name__ == "HistGradientBoostingClassifier":
             est.fit(X_mat.toarray(), aug_y.astype(int), sample_weight=aug_w)
         else:
             est.fit(X_mat, aug_y.astype(int), sample_weight=aug_w)
@@ -839,6 +864,8 @@ def _fit_candidate(
         return bundle
 
     # Fast linear baseline (`main_effect_lr`)
+    from sklearn.linear_model import LogisticRegression
+
     est_lr = LogisticRegression(C=0.4, max_iter=500)
     bundle = DraftModelBundle(
         "main_effect_lr",
@@ -880,7 +907,7 @@ def _build_fm_lgbm_ensemble(
             blended = float(cand_a) * lf + (1.0 - float(cand_a)) * ll
             t_opt = _fit_temperature(val_y, blended)
             p = np.clip(_sigmoid(blended / t_opt), 0.02, 0.98)
-            br = float(brier_score_loss(val_y, p))
+            br = float(np.mean((val_y - p) ** 2))
             if br < best_br:
                 best_br = br
                 best_a = float(cand_a)
@@ -907,8 +934,8 @@ def _eval_metrics(y_true: np.ndarray, y_prob: np.ndarray) -> dict[str, float]:
     if len(y_true) == 0:
         return {"logloss": 0.6931, "brier": 0.25, "ece": 0.0, "accuracy": 0.5}
     p = np.clip(y_prob, 1e-5, 1.0 - 1e-5)
-    ll = float(log_loss(y_true, p, labels=[0, 1]))
-    br = float(brier_score_loss(y_true, p))
+    ll = float(-np.mean(y_true * np.log(p) + (1.0 - y_true) * np.log(1.0 - p)))
+    br = float(np.mean((y_true - p) ** 2))
     ece = compute_ece(y_true, p)
     acc = float(np.mean((p >= 0.5).astype(int) == y_true))
     return {
@@ -1472,7 +1499,7 @@ def export_bundle_portable(bundle: DraftModelBundle) -> dict[str, bytes]:
         elif b.model_type == "lightgbm" and b.estimator is not None:
             if isinstance(b.estimator, PortableLGBMEstimator):
                 txt_str = b.estimator.model_str
-            elif HAS_LIGHTGBM and isinstance(b.estimator, lgb.LGBMClassifier):
+            elif type(b.estimator).__name__ == "LGBMClassifier" and hasattr(b.estimator, "booster_"):
                 txt_str = b.estimator.booster_.model_to_string()
             else:
                 txt_str = ""
@@ -1480,7 +1507,7 @@ def export_bundle_portable(bundle: DraftModelBundle) -> dict[str, bytes]:
                 txt_name = f"{prefix}lgbm.txt"
                 files[txt_name] = txt_str.encode("utf-8")
                 meta["lgb_model_txt"] = txt_name
-        elif b.model_type == "main_effect_lr" and isinstance(b.estimator, LogisticRegression):
+        elif b.model_type == "main_effect_lr" and type(b.estimator).__name__ == "LogisticRegression":
             buf = _io.BytesIO()
             np.savez_compressed(
                 buf,
@@ -1580,6 +1607,8 @@ def import_bundle_portable(files: dict[str, bytes]) -> DraftModelBundle:
             )
 
         if m_type == "main_effect_lr":
+            from sklearn.linear_model import LogisticRegression
+
             lr = LogisticRegression()
             data = np.load(_io.BytesIO(files[meta["lr_npz"]]))
             lr.coef_ = data["coef"]

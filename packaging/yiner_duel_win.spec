@@ -23,6 +23,7 @@ hiddenimports = [
     "sqlalchemy.dialects.sqlite",
     "httpx",
     "anyio",
+    "scipy.sparse",
 ]
 
 for pkg in ("rapidocr_onnxruntime", "lightgbm", "onnxruntime", "pypinyin"):

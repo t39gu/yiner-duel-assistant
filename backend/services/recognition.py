@@ -356,8 +356,12 @@ class IconTemplateMatcher:
         self._ban_meta: list[str] = []
         self._unique_ids: set[str] = set()
         self._skin_file_count: int = 0
+        self._loaded: bool = False
         self._lock = threading.Lock()
-        self.reload_templates()
+
+    def _ensure_loaded(self) -> None:
+        if not self._loaded:
+            self.reload_templates()
 
     def _encode(self, img: np.ndarray, mask: Optional[np.ndarray] = None) -> np.ndarray:
         s = self.PATCH_SIZE
@@ -433,15 +437,18 @@ class IconTemplateMatcher:
             self._ban_meta = ban_meta
             self._unique_ids = unique
             self._skin_file_count = skin_files
+            self._loaded = True
             return len(unique)
 
     @property
     def template_count(self) -> int:
+        self._ensure_loaded()
         with self._lock:
             return len(self._unique_ids)
 
     @property
     def skin_template_count(self) -> int:
+        self._ensure_loaded()
         with self._lock:
             return self._skin_file_count
 
@@ -509,6 +516,7 @@ class IconTemplateMatcher:
         if float(p_gray.std()) < 24.0 or float(np.percentile(p_v, 90)) < 120.0:
             return None, 0.0, False
 
+        self._ensure_loaded()
         with self._lock:
             b_mat = self._ban_matrix
             b_meta = self._ban_meta
@@ -559,6 +567,7 @@ class IconTemplateMatcher:
             if mean_v < DIMMED_SLOT_BRIGHTNESS_THRESHOLD:
                 return None, 0.0, False
 
+        self._ensure_loaded()
         with self._lock:
             t_mat = self._t_matrix
             t_meta = self._t_meta

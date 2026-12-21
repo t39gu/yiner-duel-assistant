@@ -61,11 +61,15 @@ jobs:
           }
           Copy-Item "packaging\README-WINDOWS.md" "$distDir\使用说明.txt" -Force
 
-      - name: Smoke Test Windows Executable (real startup + API check)
+      - name: Smoke Test Windows Executable (real startup + Chinese TEMP + API check)
         shell: pwsh
         run: |
           $env:YYS_NO_BROWSER = "1"
           $env:YYS_NO_PAUSE = "1"
+          $cnTemp = "C:\Temp\银耳测试"
+          New-Item -ItemType Directory -Force -Path $cnTemp | Out-Null
+          $env:TEMP = $cnTemp
+          $env:TMP = $cnTemp
           $exe = Resolve-Path "dist\银耳斗技小助手\银耳斗技小助手.exe"
           $proc = Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -PassThru -RedirectStandardOutput "smoke_out.log" -RedirectStandardError "smoke_err.log"
           $ok = $false
@@ -101,9 +105,11 @@ jobs:
           Write-Host "Recommend winrate: $($rec.winrate.point)"
           Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 1
-          # Clean runtime DB created during smoke test so release zip starts fresh
+          if (Test-Path "dist\银耳斗技小助手\data\startup.log") { Get-Content "dist\银耳斗技小助手\data\startup.log" }
+          # Clean runtime DB & logs created during smoke test so release zip starts fresh
           Remove-Item "dist\银耳斗技小助手\data\yiner_duel.db*" -Force -ErrorAction SilentlyContinue
           Remove-Item "dist\银耳斗技小助手\data\crash.log" -Force -ErrorAction SilentlyContinue
+          Remove-Item "dist\银耳斗技小助手\data\startup.log" -Force -ErrorAction SilentlyContinue
 
       - name: Package Windows Zip (ASCII release asset filename)
         shell: pwsh

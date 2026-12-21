@@ -29,10 +29,26 @@ from backend.routers import (
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    import threading
+
     init_db()
     with SessionLocal() as db:
         seed_initial_data(db)
-        warmup_recommendation_caches(db)
+
+    def _bg_warmup() -> None:
+        try:
+            from backend.services.recognition import recognition_engine
+
+            recognition_engine.matcher.reload_templates()
+        except Exception:
+            pass
+        try:
+            with SessionLocal() as wdb:
+                warmup_recommendation_caches(wdb)
+        except Exception:
+            pass
+
+    threading.Thread(target=_bg_warmup, daemon=True).start()
     yield
 
 
