@@ -9,8 +9,8 @@ if [ ! -d ".venv" ]; then
   python3 -m venv .venv
   ./.venv/bin/pip install -i https://pypi.tuna.tsinghua.edu.cn/simple \
     fastapi "uvicorn[standard]" pydantic pydantic-settings sqlalchemy aiosqlite \
-    numpy scipy scikit-learn lightgbm opencv-python-headless pillow httpx \
-    websockets python-multipart pytest pytest-asyncio
+    numpy scipy scikit-learn lightgbm joblib opencv-python-headless pillow httpx \
+    websockets python-multipart pypinyin pytest pytest-asyncio
 fi
 
 if [ ! -f "frontend/dist/index.html" ]; then

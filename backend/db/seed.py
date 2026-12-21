@@ -98,7 +98,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "ollama_embed_model": "bge-m3",
     "ollama_auto_explain": False,
     "current_season": "2026-S4",
-    "update_github_repo": "",
+    "update_github_repo": "t39gu/yiner-duel-assistant",
     "update_manifest_url": "",
     "update_mirror_prefix": "https://ghfast.top/",
     "roi_preset": {

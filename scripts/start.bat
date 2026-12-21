@@ -5,7 +5,7 @@ cd /d "%~dp0.."
 if not exist ".venv\Scripts\python.exe" (
   echo [Init] Creating Python venv and installing dependencies...
   python -m venv .venv
-  .venv\Scripts\pip.exe install -i https://pypi.tuna.tsinghua.edu.cn/simple fastapi "uvicorn[standard]" pydantic pydantic-settings sqlalchemy aiosqlite numpy scipy scikit-learn lightgbm opencv-python-headless pillow httpx websockets python-multipart
+  .venv\Scripts\pip.exe install -i https://pypi.tuna.tsinghua.edu.cn/simple fastapi "uvicorn[standard]" pydantic pydantic-settings sqlalchemy aiosqlite numpy scipy scikit-learn lightgbm joblib opencv-python-headless pillow httpx websockets python-multipart rapidocr-onnxruntime pypinyin
 )
 
 if not exist "frontend\dist\index.html" (
