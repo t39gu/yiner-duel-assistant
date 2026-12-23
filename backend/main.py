@@ -14,6 +14,7 @@ from backend.db.database import SessionLocal, init_db
 from backend.db.seed import seed_initial_data
 from backend.services.model_arena import warmup_recommendation_caches
 from backend.routers import (
+    draft_notes,
     hot_lineups,
     matches,
     models,
@@ -75,6 +76,7 @@ app.add_middleware(
 # Register routers
 app.include_router(recognition.router)
 app.include_router(recommend.router)
+app.include_router(draft_notes.router)
 app.include_router(hot_lineups.router)
 app.include_router(sync.router)
 app.include_router(updates.router)

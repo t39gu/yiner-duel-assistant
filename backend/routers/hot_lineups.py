@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from backend.db.database import get_db
+from backend.routers.settings import require_admin
 from backend.services.hot_lineups import hot_lineup_sync_manager, list_hot_lineups
 
 router = APIRouter(tags=["hot-lineups"])
@@ -25,7 +26,10 @@ def api_list_hot_lineups(limit: int = 10, db: Session = Depends(get_db)):
 
 
 @router.post("/api/hot-lineups/sync")
-def api_sync_hot_lineups(req: Optional[HotLineupSyncReq] = None):
+def api_sync_hot_lineups(
+    req: Optional[HotLineupSyncReq] = None,
+    _admin: bool = Depends(require_admin),
+):
     port = req.port if req else None
     top_k = req.top_k if req else 10
     return hot_lineup_sync_manager.start_sync(port=port, top_k=top_k)

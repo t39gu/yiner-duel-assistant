@@ -29,11 +29,13 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 from PIL import Image
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.config import ICONS_DIR, RAW_DUMPS_DIR
 from backend.db.database import SessionLocal
 from backend.db.models import Shikigami, SyncRun, local_now
+from backend.db.seed import get_official_release_order_map
 from backend.services.adb_client import ADBError, BOUNDS_RE, MuMuADBClient, UINode
 from backend.services.dashen_sync import (
     CIRCUIT_BREAKER_PATTERNS,
@@ -476,6 +478,11 @@ def extract_avatars_from_catalog_page(
                 sid = _slugify_shikigami_id(name)
                 if db.get(Shikigami, sid) is None:
                     color = PALETTE_COLORS[int(hashlib.md5(name.encode()).hexdigest(), 16) % len(PALETTE_COLORS)]
+                    order_map = get_official_release_order_map()
+                    rel_order = order_map.get(name)
+                    if not rel_order:
+                        max_ord = db.query(func.max(Shikigami.release_order)).scalar() or 100
+                        rel_order = int(max_ord) + 1
                     db.add(
                         Shikigami(
                             id=sid,
@@ -486,6 +493,7 @@ def extract_avatars_from_catalog_page(
                             aliases_json=json.dumps([name], ensure_ascii=False),
                             icon_path="",
                             in_pool=1 if (rarity_hint in (None, "UR", "SP", "SSR", "SR")) else 0,
+                            release_order=rel_order,
                         )
                     )
                     db.flush()

@@ -121,11 +121,13 @@ def export_release_bundle(
     github_repo: Optional[str] = None,
     include_icons: bool = True,
     release_notes: str = "",
+    release_tag: Optional[str] = None,
 ) -> dict[str, Any]:
     """Export a portable cross-platform release `.zip` + `manifest.json` into `data/releases/`."""
     RELEASES_DIR.mkdir(parents=True, exist_ok=True)
     now = local_now()
     version = f"data-{now.strftime('%Y%m%d-%H%M%S')}"
+    tag_for_url = (release_tag or "").strip() or version
     repo = _normalize_repo(github_repo or str(get_setting(db, "update_github_repo", "") or ""))
     if github_repo is not None:
         set_setting(db, "update_github_repo", repo)
@@ -142,6 +144,7 @@ def export_release_bundle(
             "aliases_json": r.aliases_json,
             "role": r.role,
             "color_hex": r.color_hex,
+            "release_order": int(r.release_order or 0),
         }
         for r in sh_rows
     ]
@@ -262,7 +265,7 @@ def export_release_bundle(
     size_bytes = len(raw_zip)
 
     download_url = (
-        f"https://github.com/{repo}/releases/download/{version}/{bundle_filename}"
+        f"https://github.com/{repo}/releases/download/{tag_for_url}/{bundle_filename}"
         if repo
         else bundle_filename
     )
@@ -406,6 +409,8 @@ def apply_bundle_zip_bytes(
                     row.rarity = str(item.get("rarity") or row.rarity)
                     row.role = str(item.get("role") or row.role)
                     row.color_hex = str(item.get("color_hex") or row.color_hex)
+                    if item.get("release_order"):
+                        row.release_order = int(item["release_order"])
                 elif nm not in existing_names:
                     db.add(
                         Shikigami(
@@ -416,6 +421,7 @@ def apply_bundle_zip_bytes(
                             role=str(item.get("role") or "斗技式神"),
                             color_hex=str(item.get("color_hex") or "#6366f1"),
                             in_pool=1,
+                            release_order=int(item.get("release_order") or 0),
                         )
                     )
                     existing_names.add(nm)
@@ -564,6 +570,12 @@ def apply_bundle_zip_bytes(
     set_setting(db, "applied_bundle_at", local_now().isoformat())
     recompute_stats_daily(db)
     invalidate_recommendation_caches()
+    try:
+        from backend.services.soul_matcher import invalidate_soul_profile_cache
+
+        invalidate_soul_profile_cache()
+    except Exception:
+        pass
     warmup_recommendation_caches(db)
 
     try:

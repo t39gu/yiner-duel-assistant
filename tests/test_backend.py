@@ -685,6 +685,10 @@ def test_hot_lineups_save_and_list(client: TestClient):
     assert abs(body["items"][0]["winrate"] - 0.8303) < 1e-4
     assert len(body["items"][0]["lineup"]) == 5
 
+    # Updating hot lineups must require admin authentication
+    r_unauth = client.post("/api/hot-lineups/sync", json={"top_k": 10})
+    assert r_unauth.status_code == 403
+
 
 def test_portable_model_and_release_bundle_safe_merge(client: TestClient):
     """Verify pickle-free model export/reload matches original predictions & safe-merge preserves personal matches."""
@@ -734,3 +738,307 @@ def test_portable_model_and_release_bundle_safe_merge(client: TestClient):
         # Personal live_screen match MUST remain untouched!
         assert db.get(Match, personal_id) is not None
         assert db.get(Match, "dashen-test-onmyoji-001") is not None
+
+
+def test_soul_prediction_and_battle_date_filter(client: TestClient):
+    """Verify scraped Souls aggregate into /api/recommend board/rec likely_souls AND /api/matches date filter works."""
+    from datetime import datetime
+    from backend.db.models import Match, MatchPlayer
+    from backend.services.soul_matcher import invalidate_soul_profile_cache
+
+    with SessionLocal() as db:
+        local_tz = datetime.now().astimezone().tzinfo
+        m1_id = "dashen-soul-date-001"
+        m2_id = "dashen-soul-date-002"
+        db.add(
+            Match(
+                id=m1_id,
+                source="dashen_adb",
+                started_at=datetime(2026, 12, 10, 14, 0, tzinfo=local_tz),
+                rank="120星",
+                result="ally_win",
+                duration=95,
+                raw_json='{"ally_souls":["招财猫","火灵","伤魂鸟","木魅","共潜"],"enemy_souls":["散件","海月火玉","钟灵","地藏像","薙魂"]}',
+            )
+        )
+        db.add(MatchPlayer(match_id=m1_id, side="ally", player_label="银耳大佬", onmyoji_id="seimei", lineup_json='["sp_shuten","sp_zen_ungaikyo","sp_satori","hakuzosu","kotodama"]'))
+        db.add(MatchPlayer(match_id=m1_id, side="enemy", player_label="蓝辕尘", onmyoji_id="kagura", lineup_json='["sp_menreiki","susanoo","enma","taki","senhime"]'))
+
+        db.add(
+            Match(
+                id=m2_id,
+                source="dashen_adb",
+                started_at=datetime(2026, 12, 20, 18, 30, tzinfo=local_tz),
+                rank="125星",
+                result="enemy_win",
+                duration=110,
+                raw_json='{"ally_souls":["招财猫","共潜","伤魂鸟","木魅","火灵"]}',
+            )
+        )
+        db.add(MatchPlayer(match_id=m2_id, side="ally", player_label="BAKA猫", onmyoji_id="seimei", lineup_json='["sp_shuten","sp_zen_ungaikyo","sp_satori","hakuzosu","kotodama"]'))
+        db.add(MatchPlayer(match_id=m2_id, side="enemy", player_label="银耳大佬", onmyoji_id="kagura", lineup_json='["sp_menreiki","amaterasu","enma","taki","senhime"]'))
+        db.commit()
+    invalidate_soul_profile_cache()
+
+    # 1. Date range filter narrows accurately to 2026-12-10 only, and exposes scraped `soul` on lineup items
+    r_d1 = client.get("/api/matches", params={"source": "dashen_adb", "start_date": "2026-12-10", "end_date": "2026-12-10"})
+    assert r_d1.status_code == 200
+    ids_d1 = [x["id"] for x in r_d1.json()["items"]]
+    assert m1_id in ids_d1 and m2_id not in ids_d1
+    m1_obj = next(x for x in r_d1.json()["items"] if x["id"] == m1_id)
+    assert m1_obj["ally_lineup"][0]["soul"] == "招财猫"
+    assert m1_obj["enemy_lineup"][0]["soul"] == "散件"
+    assert m1_obj["ally_label"] == "银耳大佬"
+    assert m1_obj["enemy_label"] == "蓝辕尘"
+
+    # 1b. Player ID filter finds all matches where player is on EITHER side & computes player's true winrate (2/2 = 100%)
+    r_p = client.get("/api/matches", params={"source": "dashen_adb", "player_id": "银耳大佬"})
+    assert r_p.status_code == 200
+    p_body = r_p.json()
+    assert p_body["total"] == 2
+    assert p_body["winrate"] == 1.0
+
+    # 1c. Date preset filter (7d vs before_7d)
+    r_7d = client.get("/api/matches", params={"source": "dashen_adb", "date_preset": "7d"})
+    r_old = client.get("/api/matches", params={"source": "dashen_adb", "date_preset": "before_7d"})
+    assert r_7d.status_code == 200 and r_old.status_code == 200
+    ids_7d = {x["id"] for x in r_7d.json()["items"]}
+    ids_old = {x["id"] for x in r_old.json()["items"]}
+    assert m2_id in ids_7d and m1_id not in ids_7d
+    assert m1_id in ids_old and m2_id not in ids_old
+
+    # 2. /api/recommend returns likely Souls for ally & enemy board picks AND recommended picks
+    r_rec = client.post(
+        "/api/recommend",
+        json={"ally_picks": ["sp_shuten"], "enemy_picks": ["sp_menreiki"], "ally_bans": [], "enemy_bans": []},
+    )
+    assert r_rec.status_code == 200
+    body = r_rec.json()
+    assert body["ally_board_souls"]["sp_shuten"][0]["name"] == "招财猫"
+    assert body["ally_board_souls"]["sp_shuten"][0]["source"] == "scraped"
+    assert body["enemy_board_souls"]["sp_menreiki"][0]["name"] == "散件"
+    assert len(body["ally_next_picks"]) > 0
+    assert "likely_souls" in body["ally_next_picks"][0]
+
+
+def test_batch_delete_and_shikigami_order_and_popularity(client: TestClient):
+    """Verify batch match deletion, Shikigami newest-first release order, and popularity counts."""
+    from datetime import datetime
+    from backend.db.models import DraftAction, Match, MatchPlayer
+
+    with SessionLocal() as db:
+        local_tz = datetime.now().astimezone().tzinfo
+        for idx, mid in enumerate(["live-batch-001", "live-batch-002", "live-batch-003"]):
+            db.add(
+                Match(
+                    id=mid,
+                    source="live_screen",
+                    started_at=datetime(2026, 12, 22, 10 + idx, 0, tzinfo=local_tz),
+                    rank="名士",
+                    result="ally_win",
+                    duration=90,
+                )
+            )
+            db.add(
+                MatchPlayer(
+                    match_id=mid,
+                    side="ally",
+                    onmyoji_id="seimei",
+                    lineup_json='["sp_shuten"]',
+                )
+            )
+            db.add(
+                DraftAction(
+                    match_id=mid,
+                    step=2,
+                    side="ally",
+                    action="pick",
+                    shikigami_id="sp_shuten",
+                )
+            )
+        db.commit()
+
+    # 1. GET /api/shikigami exposes newest-first release_order and popularity_count
+    r_sh = client.get("/api/shikigami")
+    assert r_sh.status_code == 200
+    items = r_sh.json()
+    non_onmyoji = [x for x in items if x["rarity"] != "ONMYOJI"]
+    assert len(non_onmyoji) > 5
+    # Verify non-Onmyoji items are strictly ordered by release_order DESC
+    orders = [x["release_order"] for x in non_onmyoji]
+    assert orders == sorted(orders, reverse=True)
+    # 平将门 (2025) must appear before 阎魔 (launch 2016)
+    idx_pjm = next(i for i, x in enumerate(non_onmyoji) if x["name"] == "平将门")
+    idx_enma = next(i for i, x in enumerate(non_onmyoji) if x["name"] == "阎魔")
+    assert idx_pjm < idx_enma
+    shuten = next(x for x in items if x["id"] == "sp_shuten")
+    assert shuten["popularity_count"] >= 3
+
+    # 2. Batch delete two of the three matches; third remains untouched
+    r_del = client.post("/api/matches/batch-delete", json={"match_ids": ["live-batch-001", "live-batch-002"]})
+    assert r_del.status_code == 200
+    assert r_del.json()["deleted"] == 2
+    assert set(r_del.json()["deleted_ids"]) == {"live-batch-001", "live-batch-002"}
+
+    r_hist = client.get("/api/matches", params={"source": "live_screen"})
+    assert r_hist.status_code == 200
+    rem_ids = {m["id"] for m in r_hist.json()["items"]}
+    assert "live-batch-001" not in rem_ids
+    assert "live-batch-002" not in rem_ids
+    assert "live-batch-003" in rem_ids
+
+
+def test_draft_notes_crud(client: TestClient):
+    """Verify Draft Notebooks, Notes CRUD, category soft-delete, and 7-day Trash restore & auto-purge."""
+    from datetime import timedelta
+    from backend.db.models import DraftNote, local_now
+
+    # 1. Create a new notebook & rename it
+    r_nb = client.post("/api/draft-notebooks", json={"name": "Ban禅导图"})
+    assert r_nb.status_code == 200
+    nb_id = r_nb.json()["id"]
+    r_ren = client.put(f"/api/draft-notebooks/{nb_id}", json={"name": "Ban禅冲分本"})
+    assert r_ren.status_code == 200 and r_ren.json()["name"] == "Ban禅冲分本"
+
+    # 2. Create two notes in two categories inside this notebook
+    r_c1 = client.post(
+        "/api/draft-notes",
+        json={
+            "notebook_id": nb_id,
+            "category": "禅吞",
+            "ally_lineup": ["sp_shuten", "sp_zen_ungaikyo"],
+            "enemy_lineup": ["sp_menreiki", "susanoo"],
+            "ally_onmyoji_id": "seimei",
+            "enemy_onmyoji_id": "kagura",
+            "ally_souls": ["招财猫", "共潜"],
+            "source_type": "battle_search",
+            "notes": "三手亮禅镜解控",
+        },
+    )
+    assert r_c1.status_code == 200
+    n1 = r_c1.json()
+    assert n1["notebook_id"] == nb_id
+    assert n1["ally_lineup"][0]["soul"] == "招财猫"
+
+    r_c2 = client.post(
+        "/api/draft-notes",
+        json={
+            "notebook_id": nb_id,
+            "category": "挖土",
+            "ally_lineup": ["sp_shuten"],
+            "enemy_lineup": ["amaterasu"],
+            "source_type": "manual",
+        },
+    )
+    assert r_c2.status_code == 200
+    n2_id = r_c2.json()["id"]
+
+    # 3. Single lineup soft-delete -> appears in Trash -> restore
+    r_del1 = client.delete(f"/api/draft-notes/{n1['id']}")
+    assert r_del1.status_code == 200 and r_del1.json()["trashed"] is True
+    r_trash = client.get("/api/draft-notes/trash")
+    assert r_trash.status_code == 200
+    assert any(x["id"] == n1["id"] and x["days_left"] == 7 for x in r_trash.json()["deleted_notes"])
+    r_res1 = client.post(f"/api/draft-notes/trash/restore-note/{n1['id']}")
+    assert r_res1.status_code == 200
+
+    # 4. Category soft-delete -> moves category notes to Trash
+    r_dcat = client.post("/api/draft-notes/delete-category", json={"notebook_id": nb_id, "category": "挖土"})
+    assert r_dcat.status_code == 200 and r_dcat.json()["deleted"] == 1
+    r_list = client.get("/api/draft-notes", params={"notebook_id": nb_id})
+    assert r_list.status_code == 200
+    assert [x["id"] for x in r_list.json()["items"]] == [n1["id"]]
+
+    # 5. Notebook soft-delete -> moves notebook + remaining notes to Trash -> restore notebook
+    r_dnb = client.delete(f"/api/draft-notebooks/{nb_id}")
+    assert r_dnb.status_code == 200 and r_dnb.json()["deleted_notes"] == 1
+    r_trash2 = client.get("/api/draft-notes/trash")
+    assert any(x["id"] == nb_id for x in r_trash2.json()["deleted_notebooks"])
+    r_rnb = client.post(f"/api/draft-notes/trash/restore-notebook/{nb_id}")
+    assert r_rnb.status_code == 200 and r_rnb.json()["restored_notes"] >= 1
+
+    # 6. Auto-purge expired (>7 days) trash item
+    with SessionLocal() as db:
+        row = db.get(DraftNote, n2_id)
+        assert row is not None
+        row.deleted_at = local_now() - timedelta(days=8)
+        db.commit()
+    r_trash3 = client.get("/api/draft-notes/trash")
+    assert r_trash3.status_code == 200
+    assert all(x["id"] != n2_id for x in r_trash3.json()["deleted_notes"])
+    with SessionLocal() as db:
+        assert db.get(DraftNote, n2_id) is None
+
+
+def test_mirror_match_enemy_soul_merge(client: TestClient):
+    """Verify scraping Player A then mirror Player B backfills Enemy Souls without duplicate rows."""
+    import json
+    from datetime import datetime, timezone
+    from backend.db.models import Match
+    from backend.services.dashen_sync import (
+        DashenSyncManager,
+        is_dashen_row_already_saved,
+    )
+
+    mgr = DashenSyncManager()
+    dt = datetime(2026, 12, 22, 13, 30, 0, tzinfo=timezone.utc)
+    p_a = ["sp_shuten", "sp_zen_ungaikyo", "susanoo", "kotodama", "hakuzosu"]
+    p_b = ["sp_menreiki", "sp_kaguya", "amaterasu", "sp_satori", "enma"]
+
+    with SessionLocal() as db:
+        # 1. Scrape from Player A's profile (captures Player A's ally_souls only)
+        added1 = mgr._persist_parsed_records(
+            db,
+            [
+                {
+                    "id": "dashen-mirror-soul-a",
+                    "source": "dashen_adb",
+                    "started_at": dt.isoformat(),
+                    "duration": 100,
+                    "rank": "80星",
+                    "result": "ally_win",
+                    "ally_player": "玩家甲测试",
+                    "enemy_player": "玩家乙测试",
+                    "ally_lineup": p_a,
+                    "enemy_lineup": p_b,
+                    "ally_souls": ["招财猫", "共潜", "海月火玉", "魅妖", "地藏像"],
+                    "enemy_souls": [],
+                }
+            ],
+        )
+        assert added1 == 1
+
+        # 2. When later visiting Player B's profile, pre-tap dedup with require_player_souls=True allows backfill!
+        assert is_dashen_row_already_saved(db, "玩家乙测试", "玩家甲测试", dt, require_player_souls=True) is False
+        # Whereas Player A already has Souls so re-visiting Player A skips immediately
+        assert is_dashen_row_already_saved(db, "玩家甲测试", "玩家乙测试", dt, require_player_souls=True) is True
+
+        # 3. Scrape mirrored match from Player B's profile -> merges into enemy_souls with 0 duplicate inserts
+        added2 = mgr._persist_parsed_records(
+            db,
+            [
+                {
+                    "id": "dashen-mirror-soul-b",
+                    "source": "dashen_adb",
+                    "started_at": dt.isoformat(),
+                    "duration": 100,
+                    "rank": "80星",
+                    "result": "enemy_win",
+                    "ally_player": "玩家乙测试",
+                    "enemy_player": "玩家甲测试",
+                    "ally_lineup": list(reversed(p_b)),  # different card order to verify ID alignment
+                    "enemy_lineup": p_a,
+                    "ally_souls": ["散件", "伤魂鸟", "针女", "火灵", "木魅"],
+                    "enemy_souls": [],
+                }
+            ],
+        )
+        assert added2 == 0
+        m = db.get(Match, "dashen-mirror-soul-a")
+        assert m is not None
+        rj = json.loads(m.raw_json)
+        assert rj["ally_souls"] == ["招财猫", "共潜", "海月火玉", "魅妖", "地藏像"]
+        # Aligned back to p_b order: [enma->散件, sp_satori->伤魂鸟, amaterasu->针女, sp_kaguya->火灵, sp_menreiki->木魅] reversed!
+        assert rj["enemy_souls"] == ["木魅", "火灵", "针女", "伤魂鸟", "散件"]
+        # Now Player B also has Souls -> future visits skip immediately
+        assert is_dashen_row_already_saved(db, "玩家乙测试", "玩家甲测试", dt, require_player_souls=True) is True

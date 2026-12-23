@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from backend.db.database import get_db
@@ -26,6 +27,10 @@ def api_search_matches(
     server: Optional[str] = None,
     result: Optional[str] = None,
     source: Optional[str] = None,
+    player_id: Optional[str] = Query(default=None, description="Filter by player ID/name on either side"),
+    date_preset: Optional[str] = Query(default=None, description="1d | 3d | 7d | before_7d"),
+    start_date: Optional[str] = Query(default=None, description="Start date YYYY-MM-DD (local timezone, inclusive)"),
+    end_date: Optional[str] = Query(default=None, description="End date YYYY-MM-DD (local timezone, inclusive)"),
     limit: int = 50,
     offset: int = 0,
     db: Session = Depends(get_db),
@@ -41,6 +46,10 @@ def api_search_matches(
         server=server,
         result=result,
         source=source,
+        player_id=player_id,
+        date_preset=date_preset,
+        start_date=start_date,
+        end_date=end_date,
         limit=min(limit, 200),
         offset=max(0, offset),
     )
@@ -52,6 +61,25 @@ def clear_demo_matches(db: Session = Depends(get_db)):
     db.commit()
     recompute_stats_daily(db)
     return {"deleted": deleted}
+
+
+class BatchDeleteMatchesReq(BaseModel):
+    match_ids: list[str]
+
+
+@router.post("/api/matches/batch-delete")
+def batch_delete_matches(req: BatchDeleteMatchesReq, db: Session = Depends(get_db)):
+    ids = [str(mid).strip() for mid in req.match_ids if str(mid).strip()]
+    if not ids:
+        return {"deleted": 0, "deleted_ids": []}
+    rows = db.query(Match).filter(Match.id.in_(ids)).all()
+    deleted_ids = [r.id for r in rows]
+    for r in rows:
+        db.delete(r)
+    if deleted_ids:
+        db.commit()
+        recompute_stats_daily(db)
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids}
 
 
 @router.delete("/api/matches/{match_id}")

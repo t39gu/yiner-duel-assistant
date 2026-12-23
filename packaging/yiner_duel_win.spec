@@ -7,6 +7,7 @@ ROOT = Path(SPECPATH).parent.resolve()
 
 datas = [
     (str(ROOT / "frontend" / "dist"), "frontend/dist"),
+    (str(ROOT / "backend" / "db" / "shikigami_release_order.json"), "backend/db"),
 ]
 binaries = []
 hiddenimports = [

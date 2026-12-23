@@ -5,6 +5,10 @@ import type {
   BundleApplyResponse,
   BundleExportResponse,
   DraftMapResponse,
+  DraftNotebookItem,
+  DraftNoteItem,
+  DraftNotesResponse,
+  DraftTrashResponse,
   ExplainResponse,
   HotLineupsResponse,
   HotLineupSyncStatus,
@@ -22,8 +26,19 @@ import type {
 } from "../types";
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const adminToken = (() => {
+    try {
+      return localStorage.getItem("yys_admin_token") || "";
+    } catch {
+      return "";
+    }
+  })();
   const res = await fetch(path, {
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
+    headers: {
+      "Content-Type": "application/json",
+      ...(adminToken ? { "X-Admin-Token": adminToken } : {}),
+      ...(init?.headers || {}),
+    },
     ...init,
   });
   if (!res.ok) {
@@ -163,6 +178,11 @@ export const api = {
     return req<MatchSearchResponse>(`/api/matches?${sp.toString()}`);
   },
   deleteMatch: (id: string) => req(`/api/matches/${id}`, { method: "DELETE" }),
+  batchDeleteMatches: (match_ids: string[]) =>
+    req<{ deleted: number; deleted_ids: string[] }>("/api/matches/batch-delete", {
+      method: "POST",
+      body: JSON.stringify({ match_ids }),
+    }),
   clearDemoMatches: () => req<{ deleted: number }>("/api/matches/demo/clear", { method: "DELETE" }),
   getDraftMap: (params: { ban_filter?: string; first_pick_id?: string; max_depth?: number; min_count?: number }) => {
     const sp = new URLSearchParams();
@@ -182,6 +202,104 @@ export const api = {
       body: JSON.stringify(body || { top_k: 10 }),
     }),
   getHotLineupsStatus: () => req<HotLineupSyncStatus>("/api/hot-lineups/status"),
+
+  // Personal Draft Mind-Map Notebooks, Notes & 7-Day Trash (`导图笔记`)
+  listDraftNotebooks: () =>
+    req<{ notebooks: DraftNotebookItem[]; trash_count: number }>("/api/draft-notebooks"),
+  createDraftNotebook: (name: string) =>
+    req<DraftNotebookItem>("/api/draft-notebooks", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+  renameDraftNotebook: (id: string, name: string) =>
+    req<{ id: string; name: string }>(`/api/draft-notebooks/${id}`, {
+      method: "PUT",
+      body: JSON.stringify({ name }),
+    }),
+  deleteDraftNotebook: (id: string) =>
+    req<{ deleted_notebook_id: string; deleted_notes: number }>(`/api/draft-notebooks/${id}`, {
+      method: "DELETE",
+    }),
+  listDraftNotes: (params?: { notebook_id?: string; q?: string; category?: string; shikigami_id?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.notebook_id) sp.set("notebook_id", params.notebook_id);
+    if (params?.q) sp.set("q", params.q);
+    if (params?.category && params.category !== "全部") sp.set("category", params.category);
+    if (params?.shikigami_id) sp.set("shikigami_id", params.shikigami_id);
+    const qs = sp.toString();
+    return req<DraftNotesResponse>(`/api/draft-notes${qs ? `?${qs}` : ""}`);
+  },
+  createDraftNote: (body: {
+    notebook_id?: string;
+    title?: string;
+    category?: string;
+    tags?: string[];
+    ally_lineup: string[];
+    enemy_lineup: string[];
+    ally_onmyoji_id?: string;
+    enemy_onmyoji_id?: string;
+    ally_ban_id?: string;
+    enemy_ban_id?: string;
+    ally_souls?: string[];
+    enemy_souls?: string[];
+    result?: string;
+    source_type?: string;
+    source_match_id?: string;
+    notes?: string;
+  }) =>
+    req<DraftNoteItem>("/api/draft-notes", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateDraftNote: (
+    id: string,
+    body: {
+      notebook_id?: string;
+      title?: string;
+      category?: string;
+      tags?: string[];
+      ally_lineup?: string[];
+      enemy_lineup?: string[];
+      ally_onmyoji_id?: string;
+      enemy_onmyoji_id?: string;
+      ally_ban_id?: string;
+      enemy_ban_id?: string;
+      ally_souls?: string[];
+      enemy_souls?: string[];
+      result?: string;
+      notes?: string;
+    }
+  ) =>
+    req<DraftNoteItem>(`/api/draft-notes/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  deleteDraftNote: (id: string) =>
+    req<{ deleted: string; trashed: boolean }>(`/api/draft-notes/${id}`, { method: "DELETE" }),
+  deleteDraftCategory: (notebook_id: string, category: string) =>
+    req<{ deleted: number; notebook_id: string; category: string }>("/api/draft-notes/delete-category", {
+      method: "POST",
+      body: JSON.stringify({ notebook_id, category }),
+    }),
+  listDraftTrash: () => req<DraftTrashResponse>("/api/draft-notes/trash"),
+  restoreTrashedNote: (id: string) =>
+    req<DraftNoteItem>(`/api/draft-notes/trash/restore-note/${id}`, { method: "POST" }),
+  restoreTrashedNotebook: (id: string) =>
+    req<{ restored_notebook_id: string; restored_notes: number }>(
+      `/api/draft-notes/trash/restore-notebook/${id}`,
+      { method: "POST" }
+    ),
+  permanentlyDeleteTrashedNote: (id: string) =>
+    req<{ permanently_deleted: string }>(`/api/draft-notes/trash/note/${id}`, { method: "DELETE" }),
+  permanentlyDeleteTrashedNotebook: (id: string) =>
+    req<{ permanently_deleted_notebook: string; deleted_notes: number }>(
+      `/api/draft-notes/trash/notebook/${id}`,
+      { method: "DELETE" }
+    ),
+  emptyDraftTrash: () =>
+    req<{ deleted_notes: number; deleted_notebooks: number }>("/api/draft-notes/trash/empty", {
+      method: "DELETE",
+    }),
 
   // Sync & ADB & Import
   getAdbStatus: (port?: number) =>

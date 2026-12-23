@@ -109,7 +109,7 @@ export const HotLineupsPage: React.FC<Props> = ({ isAdmin = false }) => {
           </div>
         </div>
 
-        {(syncStatus?.running || msg) && (
+        {isAdmin && (syncStatus?.running || msg) && (
           <div
             style={{
               marginBottom: 12,

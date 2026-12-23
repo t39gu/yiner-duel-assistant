@@ -2,9 +2,56 @@
 from __future__ import annotations
 
 import json
+from functools import lru_cache
+from pathlib import Path
 from sqlalchemy.orm import Session
 
 from backend.db.models import AppSetting, Shikigami, VideoReport
+
+
+@lru_cache(maxsize=1)
+def get_official_release_order_map() -> dict[str, int]:
+    """Return mapping {shikigami_name: release_order} where higher number = newer release."""
+    order_file = Path(__file__).resolve().parent / "shikigami_release_order.json"
+    if not order_file.exists():
+        return {}
+    try:
+        data = json.loads(order_file.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    mapping: dict[str, int] = {}
+    newest_first: list[str] = data.get("newest_first") or []
+    total = len(newest_first)
+    for idx, nm in enumerate(newest_first):
+        clean = str(nm).strip()
+        if clean and clean not in mapping:
+            # 1000+ range so Shikigami release order stays positive and leaves room for new releases
+            mapping[clean] = (total - idx) + 100
+    onmyoji_list: list[str] = data.get("onmyoji_newest_first") or []
+    o_total = len(onmyoji_list)
+    for idx, nm in enumerate(onmyoji_list):
+        clean = str(nm).strip()
+        if clean and clean not in mapping:
+            mapping[clean] = o_total - idx
+    aliases: dict[str, str] = data.get("name_aliases") or {}
+    for alias, target in aliases.items():
+        if target in mapping and alias not in mapping:
+            mapping[alias] = mapping[target]
+    return mapping
+
+
+def apply_shikigami_release_orders(db: Session) -> int:
+    """Backfill official release_order for Shikigami rows currently at 0."""
+    order_map = get_official_release_order_map()
+    if not order_map:
+        return 0
+    updated = 0
+    for row in db.query(Shikigami).all():
+        target = order_map.get(row.name)
+        if target and row.release_order == 0:
+            row.release_order = target
+            updated += 1
+    return updated
 
 # Core high-frequency Onmyoji Duel (斗技) Shikigami + Onmyoji roster with real player abbreviations (简称)
 SHIKIGAMI_CATALOG: list[dict] = [
@@ -154,6 +201,7 @@ DEFAULT_VIDEOS: list[dict] = [
 def seed_initial_data(db: Session) -> None:
     """Idempotently populate Shikigami catalog, default settings, and starter video entries."""
     existing_ids = {row[0] for row in db.query(Shikigami.id).all()}
+    order_map = get_official_release_order_map()
     for item in SHIKIGAMI_CATALOG:
         if item["id"] not in existing_ids:
             db.add(
@@ -166,8 +214,11 @@ def seed_initial_data(db: Session) -> None:
                     aliases_json=json.dumps(item["aliases"], ensure_ascii=False),
                     icon_path="",
                     in_pool=1,
+                    release_order=order_map.get(item["name"], 0),
                 )
             )
+    db.flush()
+    apply_shikigami_release_orders(db)
 
     existing_keys = {row[0] for row in db.query(AppSetting.key).all()}
     for k, v in DEFAULT_SETTINGS.items():

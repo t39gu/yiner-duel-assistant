@@ -49,6 +49,7 @@ class Shikigami(Base):
     role: Mapped[str] = mapped_column(String(64), default="输出", nullable=False)
     color_hex: Mapped[str] = mapped_column(String(16), default="#6366f1", nullable=False)
     in_pool: Mapped[int] = mapped_column(Integer, default=1, nullable=False)  # user's own shikigami pool
+    release_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)  # higher = newer release
 
 
 class Match(Base):
@@ -211,3 +212,42 @@ class HotLineup(Base):
     winrate: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     pickrate: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class DraftNotebook(Base):
+    """Personal draft notebook (`导图笔记本`), each holding multiple matchup categories & lineup notes."""
+
+    __tablename__ = "draft_notebook"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+
+
+class DraftNote(Base):
+    """Personal duel draft mind-map notes (`导图笔记`): saved from history, battle search, or manual picks."""
+
+    __tablename__ = "draft_note"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    notebook_id: Mapped[str] = mapped_column(String(64), default="nb-default", nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(160), default="", nullable=False)
+    category: Mapped[str] = mapped_column(String(64), default="默认分组", nullable=False, index=True)
+    tags_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    ally_lineup_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    enemy_lineup_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    ally_onmyoji_id: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    enemy_onmyoji_id: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    ally_ban_id: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    enemy_ban_id: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    ally_souls_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    enemy_souls_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    result: Mapped[str] = mapped_column(String(16), default="unknown", nullable=False)
+    source_type: Mapped[str] = mapped_column(String(24), default="manual", nullable=False)
+    source_match_id: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)

@@ -4,11 +4,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
-from typing import Any
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Any, Optional
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from backend.config import settings as app_settings
 from backend.db.database import get_db
 from backend.services.settings_service import get_all_settings, get_setting, update_settings_bulk
 
@@ -24,6 +25,19 @@ def _admin_password(db: Session) -> str:
 
 def _issue_admin_token(password: str) -> str:
     return hashlib.sha256(f"yys-admin-token::{password}".encode("utf-8")).hexdigest()
+
+
+def require_admin(
+    x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token"),
+    db: Session = Depends(get_db),
+) -> bool:
+    """FastAPI dependency enforcing admin-only access (blocked in client_mode or without valid token)."""
+    if app_settings.client_mode:
+        raise HTTPException(status_code=403, detail="当前为普通客户端模式，仅管理员可执行此操作")
+    expected_tok = _issue_admin_token(_admin_password(db))
+    if not x_admin_token or not hmac.compare_digest(x_admin_token, expected_tok):
+        raise HTTPException(status_code=403, detail="仅管理员有权限执行此操作，请先登录管理员账号")
+    return True
 
 
 class SettingsUpdateReq(BaseModel):

@@ -10,11 +10,13 @@ import numpy as np
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.config import ICONS_DIR
 from backend.db.database import get_db
-from backend.db.models import Shikigami
+from backend.db.models import DraftAction, Shikigami
+from backend.db.seed import get_official_release_order_map
 from backend.services.recognition import recognition_engine
 
 router = APIRouter(tags=["shikigami"])
@@ -132,7 +134,7 @@ class ShikigamiUpdateReq(BaseModel):
     in_pool: Optional[bool] = None
 
 
-def _serialize(row: Shikigami) -> dict:
+def _serialize(row: Shikigami, popularity_count: int = 0) -> dict:
     try:
         aliases = json.loads(row.aliases_json)
     except Exception:
@@ -149,6 +151,8 @@ def _serialize(row: Shikigami) -> dict:
         "in_pool": bool(row.in_pool),
         "has_icon_template": has_template,
         "avatar_url": f"/api/shikigami/{row.id}/avatar" if has_template else None,
+        "release_order": int(row.release_order or 0),
+        "popularity_count": int(popularity_count),
     }
 
 
@@ -158,8 +162,22 @@ RARITY_ORDER = {"UR": 0, "SP": 1, "SSR": 2, "SR": 3, "R": 4, "N": 5, "ONMYOJI": 
 @router.get("/api/shikigami")
 def list_shikigami(q: Optional[str] = None, rarity: Optional[str] = None, db: Session = Depends(get_db)):
     rows = db.query(Shikigami).all()
-    items = [_serialize(r) for r in rows]
-    items.sort(key=lambda x: (RARITY_ORDER.get(x["rarity"], 99), x["name"]))
+    pop_rows = (
+        db.query(DraftAction.shikigami_id, func.count(DraftAction.id))
+        .group_by(DraftAction.shikigami_id)
+        .all()
+    )
+    pop_map = {str(sid): int(cnt) for sid, cnt in pop_rows}
+    items = [_serialize(r, pop_map.get(r.id, 0)) for r in rows]
+    # Default order for 式神录: newest released Shikigami first (Onmyoji placed at the end of 全部, newest-first in 阴阳师 tab)
+    items.sort(
+        key=lambda x: (
+            1 if x["rarity"] == "ONMYOJI" else 0,
+            -x["release_order"],
+            RARITY_ORDER.get(x["rarity"], 99),
+            x["name"],
+        )
+    )
     if rarity and rarity != "全部":
         items = [x for x in items if x["rarity"] == rarity]
     if q:
@@ -180,14 +198,21 @@ def list_shikigami(q: Optional[str] = None, rarity: Optional[str] = None, db: Se
 def create_shikigami(req: ShikigamiCreateReq, db: Session = Depends(get_db)):
     if db.get(Shikigami, req.id) is not None:
         raise HTTPException(status_code=409, detail="该式神 ID 已存在")
+    order_map = get_official_release_order_map()
+    clean_name = req.name.strip()
+    release_order = order_map.get(clean_name)
+    if not release_order:
+        max_ord = db.query(func.max(Shikigami.release_order)).scalar() or 100
+        release_order = int(max_ord) + 1
     row = Shikigami(
         id=req.id.strip(),
-        name=req.name.strip(),
+        name=clean_name,
         rarity=req.rarity.strip(),
         role=req.role.strip(),
         color_hex=req.color_hex.strip(),
         aliases_json=json.dumps(req.aliases, ensure_ascii=False),
         in_pool=1 if req.in_pool else 0,
+        release_order=release_order,
     )
     db.add(row)
     db.commit()
@@ -236,4 +261,4 @@ def get_shikigami_avatar(shikigami_id: str):
     icon_path = ICONS_DIR / f"{shikigami_id}.png"
     if not icon_path.exists():
         raise HTTPException(status_code=404, detail="尚未抓取或上传该式神头像")
-    return FileResponse(str(icon_path), media_type="image/png", headers={"Cache-Control": "no-cache"})
+    return FileResponse(str(icon_path), media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})

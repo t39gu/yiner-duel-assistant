@@ -52,12 +52,16 @@ jobs:
           $distDir = "dist\银耳斗技小助手"
           New-Item -ItemType Directory -Force -Path "$distDir\data\icons" | Out-Null
           New-Item -ItemType Directory -Force -Path "$distDir\data\icons_battle" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$distDir\data\icons_souls" | Out-Null
           New-Item -ItemType Directory -Force -Path "$distDir\data\models" | Out-Null
           if (Test-Path "data\icons") {
             Copy-Item "data\icons\*.png" "$distDir\data\icons\" -Force -ErrorAction SilentlyContinue
           }
           if (Test-Path "data\icons_battle") {
             Copy-Item "data\icons_battle\*.png" "$distDir\data\icons_battle\" -Force -ErrorAction SilentlyContinue
+          }
+          if (Test-Path "data\icons_souls") {
+            Copy-Item "data\icons_souls\*" "$distDir\data\icons_souls\" -Force -ErrorAction SilentlyContinue
           }
           Copy-Item "packaging\README-WINDOWS.md" "$distDir\使用说明.txt" -Force
 

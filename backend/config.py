@@ -23,11 +23,12 @@ RAW_DUMPS_DIR = DATA_DIR / "raw_dumps"
 ICONS_DIR = DATA_DIR / "icons"
 ICONS_BATTLE_DIR = DATA_DIR / "icons_battle"
 ICONS_SKINS_DIR = DATA_DIR / "icons_skins"
+ICONS_SOULS_DIR = DATA_DIR / "icons_souls"
 MODELS_DIR = DATA_DIR / "models"
 RELEASES_DIR = DATA_DIR / "releases"
 DB_PATH = DATA_DIR / "yiner_duel.db"
 
-for _d in (DATA_DIR, RAW_DUMPS_DIR, ICONS_DIR, ICONS_BATTLE_DIR, ICONS_SKINS_DIR, MODELS_DIR, RELEASES_DIR):
+for _d in (DATA_DIR, RAW_DUMPS_DIR, ICONS_DIR, ICONS_BATTLE_DIR, ICONS_SKINS_DIR, ICONS_SOULS_DIR, MODELS_DIR, RELEASES_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 

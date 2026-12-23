@@ -3,6 +3,7 @@ export type NavTab =
   | "history"
   | "search"
   | "hot_lineups"
+  | "notes"
   | "aliases"
   | "sync"
   | "logs";
@@ -18,6 +19,8 @@ export interface Shikigami {
   in_pool: boolean;
   has_icon_template: boolean;
   avatar_url?: string | null;
+  release_order?: number;
+  popularity_count?: number;
 }
 
 export interface SlotState {
@@ -66,6 +69,14 @@ export interface RecognitionState {
   }>;
 }
 
+export interface LikelySoul {
+  name: string;
+  rate: number;
+  count: number;
+  total_samples: number;
+  source: "scraped" | "meta_prior";
+}
+
 export interface AllyRecommendation {
   shikigami_id: string;
   name: string;
@@ -79,6 +90,7 @@ export interface AllyRecommendation {
   synergy_count: number;
   low_sample: boolean;
   reason: string;
+  likely_souls?: LikelySoul[];
 }
 
 export interface EnemyPrediction {
@@ -93,6 +105,7 @@ export interface EnemyPrediction {
   transition_count: number;
   low_sample: boolean;
   reason: string;
+  likely_souls?: LikelySoul[];
 }
 
 export interface RecommendationResponse {
@@ -104,6 +117,8 @@ export interface RecommendationResponse {
   };
   ally_next_picks: AllyRecommendation[];
   enemy_next_picks: EnemyPrediction[];
+  ally_board_souls?: Record<string, LikelySoul[]>;
+  enemy_board_souls?: Record<string, LikelySoul[]>;
   meta: {
     sample_count_val: number;
     sample_count_seq: number;
@@ -139,6 +154,7 @@ export interface MatchShikigamiRef {
   rarity: string;
   color_hex: string;
   has_icon_template?: boolean;
+  soul?: string;
 }
 
 export interface MatchItem {
@@ -411,4 +427,60 @@ export interface BundleExportResponse {
   model_version_id: string | null;
   model_type: string | null;
   gh_command: string;
+}
+
+export interface DraftNotebookItem {
+  id: string;
+  name: string;
+  note_count: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+  deleted_at?: string | null;
+  days_left?: number;
+}
+
+export interface DraftNoteItem {
+  id: string;
+  notebook_id: string;
+  notebook_name: string;
+  title: string;
+  category: string;
+  tags: string[];
+  ally_lineup_ids: string[];
+  enemy_lineup_ids: string[];
+  ally_lineup: MatchShikigamiRef[];
+  enemy_lineup: MatchShikigamiRef[];
+  ally_souls: string[];
+  enemy_souls: string[];
+  ally_onmyoji_id: string;
+  enemy_onmyoji_id: string;
+  ally_onmyoji_ref?: MatchShikigamiRef | null;
+  enemy_onmyoji_ref?: MatchShikigamiRef | null;
+  ally_ban_id: string;
+  enemy_ban_id: string;
+  ally_bans: MatchShikigamiRef[];
+  enemy_bans: MatchShikigamiRef[];
+  result: "ally_win" | "enemy_win" | "unknown";
+  source_type: "manual" | "history" | "battle_search";
+  source_match_id: string;
+  notes: string;
+  created_at: string | null;
+  updated_at: string | null;
+  deleted_at?: string | null;
+  days_left?: number;
+}
+
+export interface DraftNotesResponse {
+  total: number;
+  notebook_id: string;
+  notebooks: DraftNotebookItem[];
+  categories: string[];
+  trash_count: number;
+  items: DraftNoteItem[];
+}
+
+export interface DraftTrashResponse {
+  retention_days: number;
+  deleted_notebooks: DraftNotebookItem[];
+  deleted_notes: DraftNoteItem[];
 }

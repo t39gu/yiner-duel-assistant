@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { ShikigamiAvatar } from "../components/ShikigamiAvatar";
+import { getSoulBadgeColors, getSoulBadgeStyle } from "../utils/soulColors";
 import type {
   AppSettings,
   RecognitionState,
@@ -43,12 +44,16 @@ export const LiveRecognitionPage: React.FC<Props> = ({
     { index: number; name: string; port: number; foreground_package: string; app_label: string }[]
   >([]);
   const [selectedPort, setSelectedPort] = useState<number | null>(null);
+  const [isLightTheme, setIsLightTheme] = useState<boolean>(
+    () => typeof document !== "undefined" && document.documentElement.dataset.theme === "light"
+  );
   const selectedPortRef = useRef<number | null>(null);
   const [shareActive, setShareActive] = useState(false);
   const [mumuConnected, setMumuConnected] = useState(false);
   const [recognizing, setRecognizing] = useState(false);
   const mumuConnectedRef = useRef<boolean>(false);
   const reconnectTickRef = useRef<number>(0);
+  const consecutiveErrRef = useRef<number>(0);
   const adbBusyRef = useRef<boolean>(false);
   const showPreviewRef = useRef<boolean>(false);
   const lastPreviewUrlRef = useRef<string | null>(null);
@@ -59,7 +64,41 @@ export const LiveRecognitionPage: React.FC<Props> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const timerRef = useRef<number | null>(null);
+  const workerRef = useRef<Worker | null>(null);
+  const tickFnRef = useRef<(() => Promise<void>) | null>(null);
   const pipWindowRef = useRef<Window | null>(null);
+
+  const stopHeartbeat = useCallback(() => {
+    if (timerRef.current) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (workerRef.current) {
+      workerRef.current.terminate();
+      workerRef.current = null;
+    }
+  }, []);
+
+  const startHeartbeat = useCallback(
+    (intervalMs: number, onTick: () => void) => {
+      stopHeartbeat();
+      // Web Worker timer is NOT throttled by Chrome/Edge/Safari when the browser window loses focus or is in background
+      try {
+        const blob = new Blob(
+          [`let t = setInterval(() => self.postMessage(1), ${Math.max(250, intervalMs)});`],
+          { type: "application/javascript" }
+        );
+        const url = URL.createObjectURL(blob);
+        const worker = new Worker(url);
+        URL.revokeObjectURL(url);
+        worker.onmessage = () => onTick();
+        workerRef.current = worker;
+      } catch {
+        timerRef.current = window.setInterval(onTick, Math.max(250, intervalMs));
+      }
+    },
+    [stopHeartbeat]
+  );
 
   useEffect(() => {
     showPreviewRef.current = showPreview;
@@ -181,10 +220,7 @@ export const LiveRecognitionPage: React.FC<Props> = ({
         selectedPortRef.current = explicitPort;
         setSelectedPort(explicitPort);
       }
-      if (timerRef.current) {
-        window.clearInterval(timerRef.current);
-        timerRef.current = null;
-      }
+      stopHeartbeat();
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -193,6 +229,7 @@ export const LiveRecognitionPage: React.FC<Props> = ({
         streamRef.current.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
       }
+      consecutiveErrRef.current = 0;
       if (initiallyConnected) {
         const nextState = await api.startRecognition("adb_screencap");
         setState(nextState);
@@ -207,7 +244,7 @@ export const LiveRecognitionPage: React.FC<Props> = ({
       setShareActive(false);
 
       const intervalMs = Math.max(420, settings.recognition_interval_ms || 420);
-      timerRef.current = window.setInterval(async () => {
+      const runTick = async () => {
         if (adbBusyRef.current) return;
         // When disconnected, probe gently every ~4 ticks (~1.7s) and refresh running MuMu instance list
         if (!mumuConnectedRef.current) {
@@ -225,6 +262,7 @@ export const LiveRecognitionPage: React.FC<Props> = ({
             }
           }
           const s = await api.adbSnapRecognize(selectedPortRef.current ?? undefined);
+          consecutiveErrRef.current = 0;
           setState(s);
           // Fire recommendation immediately when board changes (zero React render/useEffect delay)
           const nextSig = [
@@ -257,7 +295,9 @@ export const LiveRecognitionPage: React.FC<Props> = ({
             }
           }
         } catch (e: any) {
-          if (mumuConnectedRef.current) {
+          consecutiveErrRef.current += 1;
+          // Require 2 consecutive failures before marking disconnected so brief hiccups never drop connection
+          if (consecutiveErrRef.current >= 2 && mumuConnectedRef.current) {
             mumuConnectedRef.current = false;
             setMumuConnected(false);
             setRecognizing(false);
@@ -267,9 +307,14 @@ export const LiveRecognitionPage: React.FC<Props> = ({
         } finally {
           adbBusyRef.current = false;
         }
-      }, intervalMs);
+      };
+
+      tickFnRef.current = runTick;
+      startHeartbeat(intervalMs, () => {
+        void runTick();
+      });
     },
-    [settings.recognition_interval_ms, drawImageDataUrlOnCanvas, onLiveStatusChange, refreshMumuInstances]
+    [settings.recognition_interval_ms, drawImageDataUrlOnCanvas, onLiveStatusChange, refreshMumuInstances, startHeartbeat, stopHeartbeat]
   );
 
   // Document Picture-in-Picture floating recommendation window
@@ -332,58 +377,116 @@ export const LiveRecognitionPage: React.FC<Props> = ({
       .filter((x) => !pipExcludedAlly.has(x.shikigami_id))
       .slice(0, 3)
       .map(
-        (x, i) =>
-          `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;background:${pal.card};border-radius:8px;margin-bottom:5px;border:1px solid ${pal.cardBorder};">
+        (x, i) => {
+          const soulChips = (x.likely_souls || [])
+            .slice(0, 2)
+            .map((sl) => {
+              const sc = getSoulBadgeColors(sl.name, isLight);
+              return `<span style="display:inline-block;padding:0px 5px;border-radius:4px;font-size:9.5px;font-weight:600;line-height:14px;border:1px solid ${sc.borderColor};background:${sc.background};color:${sc.color};">${sl.name}</span>`;
+            })
+            .join("");
+          return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;background:${pal.card};border-radius:8px;margin-bottom:5px;border:1px solid ${pal.cardBorder};">
             <div style="display:flex;align-items:center;gap:8px;min-width:0;">
               <span style="font-size:11px;font-weight:700;color:${i === 0 ? pal.gold : pal.muted};width:16px;text-align:center;">#${i + 1}</span>
               <img src="/api/shikigami/${x.shikigami_id}/avatar" alt="${x.name}" style="width:28px;height:28px;border-radius:6px;object-fit:cover;border:1px solid ${x.color_hex || pal.gold};flex-shrink:0;" onerror="this.style.display='none'" />
-              <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${x.name}</div>
+              <div style="min-width:0;">
+                <div style="font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${x.name}</div>
+                ${soulChips ? `<div style="display:flex;gap:3px;flex-wrap:wrap;margin-top:2px;">${soulChips}</div>` : ""}
+              </div>
             </div>
             <div style="text-align:right;flex-shrink:0;line-height:1.25;">
               <div style="color:${pal.gold};font-weight:700;font-size:13px;">${(x.score * 100).toFixed(1)}分</div>
               <div style="font-size:10px;color:${pal.muted};">胜率 ${(x.predicted_winrate * 100).toFixed(1)}% <span style="color:${x.winrate_delta >= 0 ? pal.emerald : pal.crimson};font-weight:600;">${x.winrate_delta >= 0 ? "+" : ""}${(x.winrate_delta * 100).toFixed(1)}%</span></div>
             </div>
-          </div>`
+          </div>`;
+        }
       )
       .join("");
     const enemyHtml = r.enemy_next_picks
       .filter((x) => !pipExcludedEnemy.has(x.shikigami_id))
       .slice(0, 3)
       .map(
-        (x) =>
-          `<span style="display:inline-flex;align-items:center;gap:5px;padding:3px 8px 3px 4px;background:${pal.enemyBg};border:1px solid ${pal.enemyBorder};border-radius:8px;font-size:12px;margin:2px;">
+        (x) => {
+          const topSoul = x.likely_souls?.[0]?.name || "";
+          const sc = topSoul ? getSoulBadgeColors(topSoul, isLight) : null;
+          const soulBox = topSoul && sc
+            ? `<span style="display:inline-block;padding:0px 4px;margin-left:3px;border-radius:4px;font-size:9.5px;font-weight:600;line-height:14px;border:1px solid ${sc.borderColor};background:${sc.background};color:${sc.color};">${topSoul}</span>`
+            : "";
+          return `<span style="display:inline-flex;align-items:center;gap:5px;padding:3px 8px 3px 4px;background:${pal.enemyBg};border:1px solid ${pal.enemyBorder};border-radius:8px;font-size:12px;margin:2px;">
             <img src="/api/shikigami/${x.shikigami_id}/avatar" alt="${x.name}" style="width:20px;height:20px;border-radius:4px;object-fit:cover;flex-shrink:0;" onerror="this.style.display='none'" />
-            <span>${x.name} <b style="color:${pal.enemyPct};">${(x.probability * 100).toFixed(0)}%</b></span>
-          </span>`
+            <span>${x.name}${soulBox} <b style="color:${pal.enemyPct};">${(x.probability * 100).toFixed(0)}%</b></span>
+          </span>`;
+        }
       )
       .join("");
+    const enemyPickedSoulsHtml = (s?.enemy_slots.slice(0, 5) || [])
+      .filter((sl) => Boolean(sl.shikigami_id))
+      .map((sl) => {
+        const sArr = (r.enemy_board_souls?.[sl.shikigami_id || ""] || []).slice(0, 2);
+        if (!sArr.length) return "";
+        const boxes = sArr
+          .map((x) => {
+            const sc = getSoulBadgeColors(x.name, isLight);
+            return `<span style="padding:0px 4px;border-radius:4px;font-size:9.5px;font-weight:600;border:1px solid ${sc.borderColor};background:${sc.background};color:${sc.color};">${x.name}</span>`;
+          })
+          .join(" ");
+        return `<span style="display:inline-flex;align-items:center;gap:3px;font-size:10px;padding:2px 5px;border-radius:5px;background:${pal.card};border:1px solid ${pal.cardBorder};color:${pal.text};">${sl.name} ${boxes}</span>`;
+      })
+      .filter(Boolean)
+      .join("");
+    const allyPickedSoulsHtml = (s?.ally_slots.slice(0, 5) || [])
+      .filter((sl) => Boolean(sl.shikigami_id))
+      .map((sl) => {
+        const sArr = (r.ally_board_souls?.[sl.shikigami_id || ""] || []).slice(0, 2);
+        if (!sArr.length) return "";
+        const boxes = sArr
+          .map((x) => {
+            const sc = getSoulBadgeColors(x.name, isLight);
+            return `<span style="padding:0px 4px;border-radius:4px;font-size:9.5px;font-weight:600;border:1px solid ${sc.borderColor};background:${sc.background};color:${sc.color};">${x.name}</span>`;
+          })
+          .join(" ");
+        return `<span style="display:inline-flex;align-items:center;gap:3px;font-size:10px;padding:2px 5px;border-radius:5px;background:${pal.card};border:1px solid ${pal.cardBorder};color:${pal.text};">${sl.name} ${boxes}</span>`;
+      })
+      .filter(Boolean)
+      .join("");
+    const boardSoulsBlock =
+      allyPickedSoulsHtml || enemyPickedSoulsHtml
+        ? `<div style="margin-top:8px;">
+            ${allyPickedSoulsHtml ? `<div style="font-size:11px;color:${pal.azure};margin-bottom:3px;font-weight:600;">我方常见御魂</div><div style="display:flex;flex-wrap:wrap;gap:3px;margin-bottom:5px;">${allyPickedSoulsHtml}</div>` : ""}
+            ${enemyPickedSoulsHtml ? `<div style="font-size:11px;color:${pal.crimson};margin-bottom:3px;font-weight:600;">敌方可能御魂</div><div style="display:flex;flex-wrap:wrap;gap:3px;">${enemyPickedSoulsHtml}</div>` : ""}
+          </div>`
+        : "";
     const boardSummary = s
       ? `我方 ${s.ally_slots.slice(0, 5).filter((x) => x.shikigami_id).length}/5 · 对方 ${s.enemy_slots.slice(0, 5).filter((x) => x.shikigami_id).length}/5`
       : "";
     el.innerHTML = `
-      <div style="font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:${pal.bg};color:${pal.text};padding:12px;min-height:100vh;box-sizing:border-box;">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <div style="font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:${pal.bg};color:${pal.text};min-height:100vh;box-sizing:border-box;">
+        <div style="position:sticky;top:0;z-index:10;display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:${pal.card};border-bottom:1px solid ${pal.winBorder};">
           <span style="display:inline-flex;align-items:center;gap:6px;">
-            <img src="/app-icon.png?v=2" alt="银耳" style="width:20px;height:20px;border-radius:5px;object-fit:cover;border:1px solid ${pal.winBorder};" onerror="this.style.display='none'" />
-            <strong style="color:${pal.gold};font-size:14px;">银耳斗技小助手</strong>
+            <img src="/app-icon.png?v=2" alt="银耳" style="width:18px;height:18px;border-radius:5px;object-fit:cover;border:1px solid ${pal.winBorder};" onerror="this.style.display='none'" />
+            <strong style="color:${pal.gold};font-size:13.5px;letter-spacing:0.02em;">银耳斗技小助手</strong>
           </span>
           <span style="font-size:11px;color:${pal.muted};">${boardSummary}</span>
         </div>
-        <div style="display:flex;align-items:baseline;justify-content:space-between;background:${pal.card};padding:10px 12px;border-radius:8px;margin-bottom:10px;border:1px solid ${pal.winBorder};">
-          <span style="font-size:12px;color:${pal.muted};">预估胜率</span>
-          <span style="font-size:24px;font-weight:800;color:${pal.gold};">${wr}%</span>
+        <div style="padding:10px 12px 12px;">
+          <div style="display:flex;align-items:baseline;justify-content:space-between;background:${pal.card};padding:10px 12px;border-radius:8px;margin-bottom:10px;border:1px solid ${pal.winBorder};">
+            <span style="font-size:12px;color:${pal.muted};">预估胜率</span>
+            <span style="font-size:24px;font-weight:800;color:${pal.gold};">${wr}%</span>
+          </div>
+          <div style="font-size:12px;color:${pal.azure};margin-bottom:5px;font-weight:600;">我方推荐</div>
+          ${allyHtml}
+          <div style="font-size:12px;color:${pal.crimson};margin:8px 0 4px;font-weight:600;">敌方预测</div>
+          <div style="display:flex;flex-wrap:wrap;gap:2px;">${enemyHtml}</div>
+          ${boardSoulsBlock}
         </div>
-        <div style="font-size:12px;color:${pal.azure};margin-bottom:5px;font-weight:600;">我方推荐</div>
-        ${allyHtml}
-        <div style="font-size:12px;color:${pal.crimson};margin:8px 0 4px;font-weight:600;">敌方预测</div>
-        <div style="display:flex;flex-wrap:wrap;gap:2px;">${enemyHtml}</div>
       </div>
     `;
   }, []);
 
-  // Keep open PiP floating window synchronized with Day/Night theme toggles in real time
+  // Keep main view soul badges & open PiP floating window synchronized with Day/Night theme toggles
   useEffect(() => {
     const obs = new MutationObserver(() => {
+      setIsLightTheme(document.documentElement.dataset.theme === "light");
       if (rec) updatePipContent(rec, state);
     });
     obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
@@ -462,12 +565,19 @@ export const LiveRecognitionPage: React.FC<Props> = ({
         await startMumuMonitoring(undefined, false);
       });
 
+    const onResumeFocus = () => {
+      if (document.visibilityState === "visible" && tickFnRef.current) {
+        void tickFnRef.current();
+      }
+    };
+    window.addEventListener("focus", onResumeFocus);
+    document.addEventListener("visibilitychange", onResumeFocus);
+
     return () => {
       cancelled = true;
-      if (timerRef.current) {
-        window.clearInterval(timerRef.current);
-        timerRef.current = null;
-      }
+      window.removeEventListener("focus", onResumeFocus);
+      document.removeEventListener("visibilitychange", onResumeFocus);
+      stopHeartbeat();
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -519,9 +629,11 @@ export const LiveRecognitionPage: React.FC<Props> = ({
   const handleOpenPip = async () => {
     try {
       let win: Window | null = null;
+      let usedDocPip = false;
       const anyWin = window as any;
       if (anyWin.documentPictureInPicture?.requestWindow) {
         win = await anyWin.documentPictureInPicture.requestWindow({ width: 340, height: 390 });
+        usedDocPip = true;
       } else {
         win = window.open("", "yys_pip", "width=360,height=420,resizable=yes");
       }
@@ -529,24 +641,32 @@ export const LiveRecognitionPage: React.FC<Props> = ({
         showToast("悬浮窗被浏览器拦截，请允许弹窗或在 Chrome/Edge 中打开。");
         return;
       }
-      win.document.title = "银耳斗技小助手";
-      if (win.document.head) {
-        let titleEl = win.document.head.querySelector("title");
-        if (!titleEl) {
-          titleEl = win.document.createElement("title");
-          win.document.head.appendChild(titleEl);
+      if (!usedDocPip) {
+        win.document.open();
+        win.document.write(
+          `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" /><title>银耳斗技小助手</title><link rel="icon" type="image/png" href="${window.location.origin}/favicon.png?v=2" /></head><body style="margin:0;"><div id="pip-root"></div></body></html>`
+        );
+        win.document.close();
+      } else {
+        win.document.title = "银耳斗技小助手";
+        if (win.document.head) {
+          let titleEl = win.document.head.querySelector("title");
+          if (!titleEl) {
+            titleEl = win.document.createElement("title");
+            win.document.head.appendChild(titleEl);
+          }
+          titleEl.textContent = "银耳斗技小助手";
+          if (!win.document.head.querySelector("link[rel='icon']")) {
+            const link = win.document.createElement("link");
+            link.rel = "icon";
+            link.type = "image/png";
+            link.href = `${window.location.origin}/favicon.png?v=2`;
+            win.document.head.appendChild(link);
+          }
         }
-        titleEl.textContent = "银耳斗技小助手";
-        if (!win.document.head.querySelector("link[rel='icon']")) {
-          const link = win.document.createElement("link");
-          link.rel = "icon";
-          link.type = "image/png";
-          link.href = `${window.location.origin}/favicon.png?v=2`;
-          win.document.head.appendChild(link);
-        }
+        win.document.body.style.margin = "0";
+        win.document.body.innerHTML = `<div id="pip-root"></div>`;
       }
-      win.document.body.style.margin = "0";
-      win.document.body.innerHTML = `<div id="pip-root"></div>`;
       pipWindowRef.current = win;
       if (rec) updatePipContent(rec, state);
     } catch (e: any) {
@@ -562,8 +682,21 @@ export const LiveRecognitionPage: React.FC<Props> = ({
   const renderSlot = (slot: SlotState, side: "ally" | "enemy", idx: number) => {
     const isOnmyoji = idx === 5;
     const label = isOnmyoji ? "阴阳师" : `${idx + 1}手`;
+    const likelySouls =
+      !isOnmyoji && slot.shikigami_id
+        ? (side === "ally" ? rec?.ally_board_souls : rec?.enemy_board_souls)?.[slot.shikigami_id] || []
+        : [];
+    const soulShort = likelySouls
+      .slice(0, 2)
+      .map((s) => s.name)
+      .join("/");
+    const soulTooltip = likelySouls.length
+      ? `\n可能御魂：${likelySouls
+          .map((s) => (s.source === "scraped" ? `${s.name} ${Math.round(s.rate * 100)}% (${s.count}场)` : s.name))
+          .join(" · ")}`
+      : "";
     const tooltip = slot.shikigami_id
-      ? `${side === "ally" ? "我方" : "对方"} ${label}：${slot.name}`
+      ? `${side === "ally" ? "我方" : "对方"} ${label}：${slot.name}${soulTooltip}`
       : `${side === "ally" ? "我方" : "对方"} ${label}（待识别）`;
     return (
       <div
@@ -585,6 +718,15 @@ export const LiveRecognitionPage: React.FC<Props> = ({
             <div className="slot-caption" title={slot.name}>
               {slot.name}
             </div>
+            {likelySouls.length > 0 && (
+              <div
+                className="soul-chip slot-mini"
+                style={getSoulBadgeStyle(likelySouls[0].name, isLightTheme)}
+                title={soulTooltip.trim()}
+              >
+                {soulShort}
+              </div>
+            )}
           </>
         ) : (
           <div
@@ -891,41 +1033,72 @@ export const LiveRecognitionPage: React.FC<Props> = ({
               我方推荐
             </div>
             <div className="rec-list">
-              {visibleAllyRecs.map((item, idx) => (
-                <div key={item.shikigami_id} className="rec-item">
-                  <div className="rec-left">
-                    <div className={`rec-rank ${idx === 0 ? "top1" : ""}`}>{idx + 1}</div>
-                    <ShikigamiAvatar
-                      shikigamiId={item.shikigami_id}
-                      name={item.name}
-                      colorHex={item.color_hex}
-                      hasAvatar={Boolean(avatarMap[item.shikigami_id])}
-                      size={30}
-                      shape="square"
-                    />
-                    <strong style={{ fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {item.name}
-                    </strong>
-                  </div>
-                  <div style={{ textAlign: "right", flexShrink: 0, lineHeight: 1.25 }}>
-                    <div style={{ fontWeight: 700, fontSize: 14, color: "var(--gold)" }}>
-                      {(item.score * 100).toFixed(1)}分
+              {visibleAllyRecs.map((item, idx) => {
+                const souls = (item.likely_souls || []).slice(0, 2);
+                return (
+                  <div key={item.shikigami_id} className="rec-item">
+                    <div className="rec-left">
+                      <div className={`rec-rank ${idx === 0 ? "top1" : ""}`}>{idx + 1}</div>
+                      <ShikigamiAvatar
+                        shikigamiId={item.shikigami_id}
+                        name={item.name}
+                        colorHex={item.color_hex}
+                        hasAvatar={Boolean(avatarMap[item.shikigami_id])}
+                        size={30}
+                        shape="square"
+                      />
+                      <div style={{ minWidth: 0, lineHeight: 1.25 }}>
+                        <strong
+                          style={{
+                            display: "block",
+                            fontSize: 13.5,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {item.name}
+                        </strong>
+                        {souls.length > 0 && (
+                          <div className="soul-chip-row">
+                            {souls.map((s) => (
+                              <span
+                                key={s.name}
+                                className="soul-chip"
+                                style={getSoulBadgeStyle(s.name, isLightTheme)}
+                                title={
+                                  s.source === "scraped"
+                                    ? `御魂：${s.name}（占比 ${Math.round(s.rate * 100)}%，基于 ${s.total_samples} 场）`
+                                    : `常见御魂：${s.name}`
+                                }
+                              >
+                                {s.name}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     </div>
-                    <div style={{ fontSize: 10.5, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
-                      胜率 {(item.predicted_winrate * 100).toFixed(1)}%{" "}
-                      <span
-                        style={{
-                          fontWeight: 600,
-                          color: item.winrate_delta >= 0 ? "var(--emerald)" : "var(--crimson)",
-                        }}
-                      >
-                        {item.winrate_delta >= 0 ? "+" : ""}
-                        {(item.winrate_delta * 100).toFixed(1)}%
-                      </span>
+                    <div style={{ textAlign: "right", flexShrink: 0, lineHeight: 1.25 }}>
+                      <div style={{ fontWeight: 700, fontSize: 14, color: "var(--gold)" }}>
+                        {(item.score * 100).toFixed(1)}分
+                      </div>
+                      <div style={{ fontSize: 10.5, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
+                        胜率 {(item.predicted_winrate * 100).toFixed(1)}%{" "}
+                        <span
+                          style={{
+                            fontWeight: 600,
+                            color: item.winrate_delta >= 0 ? "var(--emerald)" : "var(--crimson)",
+                          }}
+                        >
+                          {item.winrate_delta >= 0 ? "+" : ""}
+                          {(item.winrate_delta * 100).toFixed(1)}%
+                        </span>
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 
@@ -935,27 +1108,58 @@ export const LiveRecognitionPage: React.FC<Props> = ({
               敌方预测
             </div>
             <div className="rec-list">
-              {visibleEnemyRecs.map((item, idx) => (
-                <div key={item.shikigami_id} className="rec-item">
-                  <div className="rec-left">
-                    <div className="rec-rank">{idx + 1}</div>
-                    <ShikigamiAvatar
-                      shikigamiId={item.shikigami_id}
-                      name={item.name}
-                      colorHex={item.color_hex}
-                      hasAvatar={Boolean(avatarMap[item.shikigami_id])}
-                      size={28}
-                      shape="square"
-                    />
-                    <strong style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {item.name}
-                    </strong>
+              {visibleEnemyRecs.map((item, idx) => {
+                const souls = (item.likely_souls || []).slice(0, 2);
+                return (
+                  <div key={item.shikigami_id} className="rec-item">
+                    <div className="rec-left">
+                      <div className="rec-rank">{idx + 1}</div>
+                      <ShikigamiAvatar
+                        shikigamiId={item.shikigami_id}
+                        name={item.name}
+                        colorHex={item.color_hex}
+                        hasAvatar={Boolean(avatarMap[item.shikigami_id])}
+                        size={28}
+                        shape="square"
+                      />
+                      <div style={{ minWidth: 0, lineHeight: 1.25 }}>
+                        <strong
+                          style={{
+                            display: "block",
+                            fontSize: 13,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {item.name}
+                        </strong>
+                        {souls.length > 0 && (
+                          <div className="soul-chip-row">
+                            {souls.map((s) => (
+                              <span
+                                key={s.name}
+                                className="soul-chip"
+                                style={getSoulBadgeStyle(s.name, isLightTheme)}
+                                title={
+                                  s.source === "scraped"
+                                    ? `御魂：${s.name}（占比 ${Math.round(s.rate * 100)}%，基于 ${s.total_samples} 场）`
+                                    : `常见御魂：${s.name}`
+                                }
+                              >
+                                {s.name}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div style={{ fontWeight: 700, fontSize: 13.5, color: "var(--crimson)", flexShrink: 0 }}>
+                      {(item.probability * 100).toFixed(0)}%
+                    </div>
                   </div>
-                  <div style={{ fontWeight: 700, fontSize: 13.5, color: "var(--crimson)", flexShrink: 0 }}>
-                    {(item.probability * 100).toFixed(0)}%
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>

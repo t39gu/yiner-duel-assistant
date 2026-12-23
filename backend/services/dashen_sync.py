@@ -37,6 +37,7 @@ from backend.config import ICONS_BATTLE_DIR, ICONS_DIR, RAW_DUMPS_DIR
 from backend.db.database import SessionLocal
 from backend.db.models import DraftAction, Match, MatchPlayer, Shikigami, SyncRun, local_now, to_local_iso
 from backend.services.adb_client import ADBError, MuMuADBClient, UINode
+from backend.services.image_io import cv_imwrite_unicode
 from backend.services.settings_service import get_all_settings, get_setting, set_setting
 
 
@@ -959,12 +960,22 @@ def _save_player_watermark(
     set_setting(db, WATERMARKS_SETTING_KEY, watermarks)
 
 
-def is_dashen_row_already_saved(db: Session, player_name: str, opp_name: str, dt: datetime) -> bool:
+def is_dashen_row_already_saved(
+    db: Session,
+    player_name: str,
+    opp_name: str,
+    dt: datetime,
+    require_player_souls: bool = False,
+) -> bool:
     """Mirror-aware pre-tap dedup: checks if this battle already exists in DB (from either player's perspective).
 
     A player cannot finish two different duels within +-2 minutes, so matching player_hash on EITHER
     ally or enemy side within +-2 minutes catches both direct re-scrapes and Top-100 mirror matchups
     even if OCR misspelled 1 character of the opponent's name.
+
+    When `require_player_souls=True`, returns False if the existing match was saved from the opponent's
+    perspective and still has no Souls on `player_name`'s side, allowing the crawler to open the mirror
+    battle once and backfill `enemy_souls` cleanly.
     """
     p_hash = hash_player_id(player_name)
     if not p_hash:
@@ -972,7 +983,7 @@ def is_dashen_row_already_saved(db: Session, player_name: str, opp_name: str, dt
     t_lo = dt - timedelta(minutes=2)
     t_hi = dt + timedelta(minutes=2)
     hit = (
-        db.query(Match.id)
+        db.query(Match.id, MatchPlayer.side)
         .join(MatchPlayer, MatchPlayer.match_id == Match.id)
         .filter(
             Match.source == "dashen_adb",
@@ -983,12 +994,27 @@ def is_dashen_row_already_saved(db: Session, player_name: str, opp_name: str, dt
         .first()
     )
     if hit is not None:
+        if require_player_souls:
+            mid, side = hit[0], hit[1]
+            m = db.get(Match, mid)
+            if m and m.raw_json:
+                try:
+                    rj = json.loads(m.raw_json)
+                except Exception:
+                    rj = {}
+                key = "ally_souls" if side == "ally" else "enemy_souls"
+                existing_side_souls = rj.get(key) or []
+                other_key = "enemy_souls" if side == "ally" else "ally_souls"
+                other_side_souls = rj.get(other_key) or []
+                # Only enter already-saved match to backfill Enemy Souls when it's a fresh Soul-enabled mirror match
+                if side == "enemy" and not any(existing_side_souls) and any(other_side_souls):
+                    return False
         return True
     # Also check if both sides match via opponent hash in case player_name had a 1-char OCR variant
     o_hash = hash_player_id(opp_name)
     if o_hash and opp_name != "对手":
         opp_hit = (
-            db.query(Match.id)
+            db.query(Match.id, MatchPlayer.side)
             .join(MatchPlayer, MatchPlayer.match_id == Match.id)
             .filter(
                 Match.source == "dashen_adb",
@@ -999,8 +1025,7 @@ def is_dashen_row_already_saved(db: Session, player_name: str, opp_name: str, dt
             .all()
         )
         if opp_hit:
-            # Verify whether any of those matches has fuzzy-similar player name in raw_json
-            for (mid,) in opp_hit:
+            for mid, opp_side in opp_hit:
                 m = db.get(Match, mid)
                 if not m or not m.raw_json:
                     continue
@@ -1010,14 +1035,40 @@ def is_dashen_row_already_saved(db: Session, player_name: str, opp_name: str, dt
                     continue
                 for nm in (str(rj.get("ally_player", "")), str(rj.get("enemy_player", ""))):
                     if nm and len(nm) == len(player_name) and sum(1 for a, b in zip(nm, player_name) if a != b) <= 1:
+                        if require_player_souls and opp_side == "ally":
+                            if any(rj.get("ally_souls") or []) and not any(rj.get("enemy_souls") or []):
+                                return False
                         return True
     return False
 
 
-def is_dashen_lineup_duplicate(
-    db: Session, started_at: datetime, ally_ids: list[str], enemy_ids: list[str]
-) -> bool:
-    """Symmetric mirror-proof dedup at persist time: checks same minute (+-2m) + unordered {ally, enemy} lineups."""
+def _align_souls_to_lineup(source_ids: list[str], source_souls: list[str], target_ids: list[str]) -> list[str]:
+    """Align scraped 5 Souls from `source_ids` order onto `target_ids` order (handles duplicate Shikigami)."""
+    if not source_souls or not any(source_souls):
+        return []
+    buckets: dict[str, list[str]] = {}
+    for idx, sid in enumerate(source_ids):
+        sl = str(source_souls[idx]).strip() if idx < len(source_souls) else ""
+        buckets.setdefault(sid, []).append(sl)
+    out: list[str] = []
+    for sid in target_ids:
+        arr = buckets.get(sid)
+        out.append(arr.pop(0) if arr else "")
+    return out if any(out) else []
+
+
+def merge_mirror_match_souls(
+    db: Session,
+    started_at: datetime,
+    ally_ids: list[str],
+    enemy_ids: list[str],
+    ally_souls: list[str],
+    enemy_souls: Optional[list[str]] = None,
+) -> tuple[bool, bool]:
+    """Check if battle already exists (same or mirrored sides) and merge newly scraped Souls into missing side(s).
+
+    Returns `(is_duplicate, souls_merged)`.
+    """
     target_pair = tuple(sorted([tuple(sorted(ally_ids)), tuple(sorted(enemy_ids))]))
     candidates = (
         db.query(Match)
@@ -1034,13 +1085,63 @@ def is_dashen_lineup_duplicate(
         if not ally_mp or not enemy_mp:
             continue
         try:
-            ea = tuple(sorted(json.loads(ally_mp.lineup_json)))
-            ee = tuple(sorted(json.loads(enemy_mp.lineup_json)))
+            ea_list = json.loads(ally_mp.lineup_json)
+            ee_list = json.loads(enemy_mp.lineup_json)
         except Exception:
             continue
-        if tuple(sorted([ea, ee])) == target_pair:
-            return True
-    return False
+        if tuple(sorted([tuple(sorted(ea_list)), tuple(sorted(ee_list))])) != target_pair:
+            continue
+
+        # Found existing match! Merge any newly captured Souls into empty side(s)
+        merged = False
+        if any(ally_souls or []) or any(enemy_souls or []):
+            try:
+                rj = json.loads(m.raw_json or "{}")
+            except Exception:
+                rj = {}
+            same_orientation = tuple(sorted(ea_list)) == tuple(sorted(ally_ids))
+            if same_orientation:
+                if any(ally_souls or []) and not any(rj.get("ally_souls") or []):
+                    aligned = _align_souls_to_lineup(ally_ids, ally_souls, ea_list)
+                    if aligned:
+                        rj["ally_souls"] = aligned
+                        merged = True
+                if any(enemy_souls or []) and not any(rj.get("enemy_souls") or []):
+                    aligned = _align_souls_to_lineup(enemy_ids, enemy_souls or [], ee_list)
+                    if aligned:
+                        rj["enemy_souls"] = aligned
+                        merged = True
+            else:
+                # Mirrored match: current scraper's `ally` IS the existing match's `enemy`!
+                if any(ally_souls or []) and not any(rj.get("enemy_souls") or []):
+                    aligned = _align_souls_to_lineup(ally_ids, ally_souls, ee_list)
+                    if aligned:
+                        rj["enemy_souls"] = aligned
+                        merged = True
+                if any(enemy_souls or []) and not any(rj.get("ally_souls") or []):
+                    aligned = _align_souls_to_lineup(enemy_ids, enemy_souls or [], ea_list)
+                    if aligned:
+                        rj["ally_souls"] = aligned
+                        merged = True
+            if merged:
+                m.raw_json = json.dumps(rj, ensure_ascii=False)
+                db.commit()
+                try:
+                    from backend.services.soul_matcher import invalidate_soul_profile_cache
+
+                    invalidate_soul_profile_cache()
+                except Exception:
+                    pass
+        return True, merged
+    return False, False
+
+
+def is_dashen_lineup_duplicate(
+    db: Session, started_at: datetime, ally_ids: list[str], enemy_ids: list[str]
+) -> bool:
+    """Symmetric mirror-proof dedup at persist time: checks same minute (+-2m) + unordered {ally, enemy} lineups."""
+    is_dup, _ = merge_mirror_match_souls(db, started_at, ally_ids, enemy_ids, [])
+    return is_dup
 
 
 def parse_dashen_duration_sec(text: str) -> Optional[int]:
@@ -1077,6 +1178,8 @@ def parse_battle_detail_screens(
     top_ocr_text: Optional[str] = None,
     top_ocr_boxes: Optional[list[dict[str, Any]]] = None,
     mid_png_bytes: Optional[bytes] = None,
+    ally_souls: Optional[list[str]] = None,
+    enemy_souls: Optional[list[str]] = None,
 ) -> Optional[dict[str, Any]]:
     """Combine top/mid/bottom screens (timestamp/duration/win-loss + ally/enemy 5 cards + Onmyoji) into a match dict."""
     from backend.services.avatar_sync import extract_ocr_boxes_from_png
@@ -1211,6 +1314,50 @@ def parse_battle_detail_screens(
     ally_confs = [c for _, c in ally_cards]
     enemy_confs = [c for _, c in enemy_cards]
 
+    # Refine both players' IDs from the large bold header text beside each Onmyoji avatar on 「战斗详情」
+    def _ocr_header_player_id(
+        src_bgr: np.ndarray, row_y1: int, row_y2: int, row_boxes: list[tuple[int, int, int, int]]
+    ) -> Optional[str]:
+        if not row_boxes:
+            return None
+        ih, iw = src_bgr.shape[:2]
+        ch = max(40, row_y2 - row_y1)
+        x1 = min(iw - 10, int(row_boxes[0][0] + ch * 1.15))
+        x2 = min(iw, int(row_boxes[-1][2]))
+        y1 = max(0, int(row_y1 - ch * 1.65))
+        y2 = max(y1 + 20, int(row_y1 - ch * 0.95))
+        if (x2 - x1) < 80 or (y2 - y1) < 24:
+            return None
+        crop = src_bgr[y1:y2, x1:x2]
+        tmp_p = str(RAW_DUMPS_DIR / "_bd_player_id_ocr.png")
+        cv_imwrite_unicode(tmp_p, crop)
+        bxs = extract_ocr_boxes_from_png(tmp_p, crop.shape[1], crop.shape[0], fast=True)
+        for bx in sorted(bxs, key=lambda item: item["y1"]):
+            cand = re.sub(r"\s+", "", str(bx.get("text") or "")).strip()
+            if not cand or cand.isdigit() or cand in ("我方阵容", "对方阵容", "战斗详情", "我方", "对方"):
+                continue
+            if 1 <= len(cand) <= 24:
+                return cand
+        return None
+
+    clean_ally_player = (ally_player_name or "").strip()
+    clean_enemy_player = (enemy_player_name or "").strip()
+    try:
+        det_enemy = _ocr_header_player_id(bgr_bot, bot_rows[1][0], bot_rows[1][1], bot_rows[1][2])
+        if det_enemy:
+            clean_enemy_player = det_enemy
+        det_ally = _ocr_header_player_id(bgr_bot, bot_rows[0][0], bot_rows[0][1], bot_rows[0][2])
+        if not det_ally and mid_png_bytes:
+            im_m2 = Image.open(io.BytesIO(mid_png_bytes)).convert("RGB")
+            bgr_m2 = cv2.cvtColor(np.array(im_m2), cv2.COLOR_RGB2BGR)
+            m2_rows = matcher.find_card_rows_by_stars(bgr_m2)
+            if m2_rows:
+                det_ally = _ocr_header_player_id(bgr_m2, m2_rows[0][0], m2_rows[0][1], m2_rows[0][2])
+        if det_ally:
+            clean_ally_player = det_ally
+    except Exception:
+        pass
+
     # Symmetric canonical signature: timestamp + unordered pair of sorted lineups (prevents A-vs-B / B-vs-A mirror dups!)
     ts_key = started_at.strftime("%Y%m%d-%H%M")
     side_pair = sorted([",".join(sorted(ally_ids)), ",".join(sorted(enemy_ids))])
@@ -1225,8 +1372,8 @@ def parse_battle_detail_screens(
         "server": server or "全服",
         "rank": rank or "大名士",
         "result": result,
-        "ally_player": ally_player_name,
-        "enemy_player": enemy_player_name,
+        "ally_player": clean_ally_player,
+        "enemy_player": clean_enemy_player,
         "ally_lineup": ally_ids,
         "enemy_lineup": enemy_ids,
         "ally_confs": ally_confs,
@@ -1239,7 +1386,116 @@ def parse_battle_detail_screens(
     if enemy_onmyoji:
         rec_out["enemy_onmyoji"] = enemy_onmyoji
         rec_out["enemy_onmyoji_conf"] = enemy_onm_conf
+    if ally_souls and len(ally_souls) == 5 and any(ally_souls):
+        rec_out["ally_souls"] = [str(s or "") for s in ally_souls]
+    if enemy_souls and len(enemy_souls) == 5 and any(enemy_souls):
+        rec_out["enemy_souls"] = [str(s or "") for s in enemy_souls]
     return rec_out
+
+
+def _capture_row_souls_via_taps(
+    client: MuMuADBClient,
+    matcher: BattleCardMatcher,
+    initial_bgr: np.ndarray,
+    row_index: int = 0,
+    probe_first_only_if_closed: bool = False,
+) -> list[str]:
+    """Tap each of the 5 Shikigami cards in the visible Dashen row to read its 4-piece Soul (御魂).
+
+    Tapping cards inside 「战斗详情」 is a purely local WebView DOM toggle (zero network requests).
+    Closes the Soul tray afterward so subsequent layout captures remain clean.
+    """
+    from backend.services.soul_matcher import soul_matcher
+
+    rows = matcher.find_card_rows_by_stars(initial_bgr)
+    if not rows or row_index >= len(rows):
+        return []
+    ry1, ry2, boxes = rows[row_index]
+    if len(boxes) < 5:
+        return []
+
+    sh, sw = initial_bgr.shape[:2]
+    card_h = max(40, ry2 - ry1)
+    work_bgr = initial_bgr
+
+    # Ensure enough vertical room below the row for the 6-slot Soul tray (~1.65 * card_h)
+    if ry2 + int(card_h * 1.55) > sh:
+        shift_px = (ry2 + int(card_h * 1.65)) - sh
+        start_y = min(int(sh * 0.85), max(int(sh * 0.45), ry2))
+        end_y = max(int(sh * 0.16), start_y - max(120, min(int(sh * 0.50), shift_px + 40)))
+        client.swipe_dashen(sw // 2, start_y, sw // 2, end_y, duration_ms=420)
+        time.sleep(0.45)
+        raw_s = client.screencap_png()
+        work_bgr = cv2.cvtColor(np.array(Image.open(io.BytesIO(raw_s)).convert("RGB")), cv2.COLOR_RGB2BGR)
+        rows = matcher.find_card_rows_by_stars(work_bgr)
+        if not rows:
+            return []
+        target_idx = min(row_index, len(rows) - 1)
+        ry1, ry2, boxes = rows[target_idx]
+        if len(boxes) < 5:
+            return []
+
+    souls_out: list[str] = ["", "", "", "", ""]
+    tray_currently_open = False
+    last_tapped_box: Optional[tuple[int, int, int, int]] = None
+    pick_last_row = row_index >= len(rows) - 1 and row_index > 0
+
+    for idx in range(5):
+        cx1, cy1, cx2, cy2 = boxes[idx]
+        client.tap_dashen((cx1 + cx2) // 2, (cy1 + cy2) // 2)
+        time.sleep(0.32)
+        raw_c = client.screencap_png()
+        bgr_c = cv2.cvtColor(np.array(Image.open(io.BytesIO(raw_c)).convert("RGB")), cv2.COLOR_RGB2BGR)
+
+        # Re-locate row in case WebView shifted slightly on first tap
+        r_now = matcher.find_card_rows_by_stars(bgr_c)
+        if r_now:
+            t_idx = (len(r_now) - 1) if pick_last_row else min(row_index, len(r_now) - 1)
+            ry1_n, ry2_n, boxes_n = r_now[t_idx]
+            if len(boxes_n) >= 5:
+                ry1, ry2, boxes = ry1_n, ry2_n, boxes_n
+                card_h = max(40, ry2 - ry1)
+
+        # For the bottom Enemy row, the Soul tray expands BELOW the viewport on first tap because
+        # the page was already at the bottom before tapping -> scroll up once AFTER tapping card 0.
+        if idx == 0 and ry2 + int(card_h * 1.45) > sh:
+            client.swipe_dashen(sw // 2, int(sh * 0.72), sw // 2, int(sh * 0.30), duration_ms=420)
+            time.sleep(0.45)
+            raw_c = client.screencap_png()
+            bgr_c = cv2.cvtColor(np.array(Image.open(io.BytesIO(raw_c)).convert("RGB")), cv2.COLOR_RGB2BGR)
+            r_now = matcher.find_card_rows_by_stars(bgr_c)
+            if r_now:
+                t_idx = (len(r_now) - 1) if pick_last_row else min(row_index, len(r_now) - 1)
+                ry1_n, ry2_n, boxes_n = r_now[t_idx]
+                if len(boxes_n) >= 5:
+                    ry1, ry2, boxes = ry1_n, ry2_n, boxes_n
+                    card_h = max(40, ry2 - ry1)
+
+        info = soul_matcher.detect_tray_souls(bgr_c, ry1, ry2, boxes)
+        if idx == 0 and not info["tray_open"]:
+            # If card 0 was somehow already open, tapping closed it -> tap once more unless probing opponent
+            if probe_first_only_if_closed:
+                return []
+            client.tap_dashen((cx1 + cx2) // 2, (cy1 + cy2) // 2)
+            time.sleep(0.32)
+            raw_c = client.screencap_png()
+            bgr_c = cv2.cvtColor(np.array(Image.open(io.BytesIO(raw_c)).convert("RGB")), cv2.COLOR_RGB2BGR)
+            info = soul_matcher.detect_tray_souls(bgr_c, ry1, ry2, boxes)
+            if not info["tray_open"]:
+                return []
+
+        if info["tray_open"]:
+            tray_currently_open = True
+            last_tapped_box = boxes[idx]
+            souls_out[idx] = str(info.get("primary") or "")
+
+    # Close the opened Soul tray cleanly so subsequent scroll captures show clean 5v5 rows
+    if tray_currently_open and last_tapped_box is not None:
+        lx1, ly1, lx2, ly2 = last_tapped_box
+        client.tap_dashen((lx1 + lx2) // 2, (ly1 + ly2) // 2)
+        time.sleep(0.28)
+
+    return souls_out if any(souls_out) else []
 
 
 class DashenSyncManager:
@@ -1625,7 +1881,8 @@ class DashenSyncManager:
                 visited_sigs.add(row_sig)
 
                 # Layer 3 mirror-aware pre-tap dedup + chronological early-stop (newest -> oldest)
-                if is_dashen_row_already_saved(db, player_name, opp_name, dt):
+                # (Allows entering mirror matches whose Enemy Souls haven't been backfilled yet!)
+                if is_dashen_row_already_saved(db, player_name, opp_name, dt, require_player_souls=True):
                     consecutive_existing += 1
                     # Once we hit 2 consecutive already-saved battles (or reach this player's saved watermark),
                     # every row below is even older and already captured -> stop scrolling immediately!
@@ -1679,16 +1936,31 @@ class DashenSyncManager:
                             break
                     continue
 
-                # Scroll to bottom so BOTH 我方阵容 & 对方阵容 5-card rows appear together
-                # Capture mid-scroll frame (zero extra ADB taps!) so Ally Onmyoji circular avatar is always centered!
+                # Scroll to mid so 我方阵容 5-card row & Ally Onmyoji circular avatar are centered
                 client.swipe_dashen(sw // 2, int(sh * 0.78), sw // 2, int(sh * 0.36), duration_ms=650)
                 actions_used += 1
                 time.sleep(0.85)
                 bd_mid_bytes = client.screencap_png(save_name=f"{run_id}_bd_mid")
+
+                # Tap Ally's 5 Shikigami cards (pure local WebView toggle) to capture each Shikigami's Soul (御魂)
+                ally_souls: list[str] = []
+                try:
+                    bgr_mid_for_souls = cv2.cvtColor(
+                        np.array(Image.open(io.BytesIO(bd_mid_bytes)).convert("RGB")),
+                        cv2.COLOR_RGB2BGR,
+                    )
+                    ally_souls = _capture_row_souls_via_taps(client, matcher, bgr_mid_for_souls, row_index=0)
+                except Exception:
+                    ally_souls = []
+
                 client.swipe_dashen(sw // 2, int(sh * 0.86), sw // 2, int(sh * 0.14), duration_ms=650)
                 actions_used += 1
                 time.sleep(0.85)
                 bd_bot_bytes = client.screencap_png(save_name=f"{run_id}_bd_bot")
+
+                # NetEase Dashen does not open Soul trays on 「对方阵容」 directly (diff == 0.0 on tap);
+                # Enemy Souls are populated automatically via mirror-match merging when the opponent's profile is crawled.
+                enemy_souls: list[str] = []
 
                 rec = parse_battle_detail_screens(
                     top_png_path=bd_top_path,
@@ -1704,6 +1976,8 @@ class DashenSyncManager:
                     top_ocr_text=top_check_text,
                     top_ocr_boxes=top_check_boxes,
                     mid_png_bytes=bd_mid_bytes,
+                    ally_souls=ally_souls,
+                    enemy_souls=enemy_souls,
                 )
                 if rec:
                     inserted = self._persist_parsed_records(db, [rec])
@@ -2231,8 +2505,16 @@ class DashenSyncManager:
             dur_sec = int(rec.get("duration", 120))
             if len(ally_ids) != 5 or len(enemy_ids) != 5 or dur_sec < MIN_DASHEN_DURATION_SEC:
                 continue
-            # Layer 4 mirror-proof persist dedup: never insert same battle again even from opponent's profile
-            if is_dashen_lineup_duplicate(db, started_at, ally_ids, enemy_ids):
+            # Layer 4 mirror-proof persist dedup + automatic Enemy Soul backfill from mirror matches
+            is_dup, _souls_merged = merge_mirror_match_souls(
+                db,
+                started_at,
+                ally_ids,
+                enemy_ids,
+                rec.get("ally_souls") or [],
+                rec.get("enemy_souls") or [],
+            )
+            if is_dup:
                 continue
 
             m = Match(
@@ -2250,12 +2532,14 @@ class DashenSyncManager:
                 raw_json=json.dumps(rec, ensure_ascii=False),
             )
             db.add(m)
+            ally_name_clean = str(rec.get("ally_player") or "").strip() or "榜单玩家"
+            enemy_name_clean = str(rec.get("enemy_player") or "").strip() or "对手"
             db.add(
                 MatchPlayer(
                     match_id=m.id,
                     side="ally",
-                    player_id_hash=hash_player_id(rec.get("ally_player", "top_player")),
-                    player_label="榜单玩家",
+                    player_id_hash=hash_player_id(ally_name_clean),
+                    player_label=ally_name_clean[:64],
                     onmyoji_id=rec.get("ally_onmyoji") or "",
                     lineup_json=json.dumps(ally_ids, ensure_ascii=False),
                 )
@@ -2264,8 +2548,8 @@ class DashenSyncManager:
                 MatchPlayer(
                     match_id=m.id,
                     side="enemy",
-                    player_id_hash=hash_player_id(rec.get("enemy_player", "opponent")),
-                    player_label="对手",
+                    player_id_hash=hash_player_id(enemy_name_clean),
+                    player_label=enemy_name_clean[:64],
                     onmyoji_id=rec.get("enemy_onmyoji") or "",
                     lineup_json=json.dumps(enemy_ids, ensure_ascii=False),
                 )
@@ -2301,6 +2585,12 @@ class DashenSyncManager:
             added += 1
         if added > 0:
             db.commit()
+            try:
+                from backend.services.soul_matcher import invalidate_soul_profile_cache
+
+                invalidate_soul_profile_cache()
+            except Exception:
+                pass
         return added
 
 

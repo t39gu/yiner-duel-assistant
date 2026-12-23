@@ -2067,6 +2067,23 @@ def recommend_draft(
 
     tier_info = describe_data_tier(champ.n_val if champ else total_matches)
 
+    from backend.services.soul_matcher import predict_likely_souls
+
+    top_ally = ally_candidates[:top_k]
+    for item in top_ally:
+        item["likely_souls"] = predict_likely_souls(db, item["shikigami_id"], teammates=ally_picks, top_k=2)
+    for item in top_enemy:
+        item["likely_souls"] = predict_likely_souls(db, item["shikigami_id"], teammates=enemy_picks, top_k=2)
+
+    ally_board_souls = {
+        sid: predict_likely_souls(db, sid, teammates=ally_picks, top_k=2)
+        for sid in ally_picks
+    }
+    enemy_board_souls = {
+        sid: predict_likely_souls(db, sid, teammates=enemy_picks, top_k=2)
+        for sid in enemy_picks
+    }
+
     result = {
         "winrate": {
             "point": round(current_prob, 4),
@@ -2074,8 +2091,10 @@ def recommend_draft(
             "high": round(ci_high, 4),
             "low_sample_warning": total_matches < 30,
         },
-        "ally_next_picks": ally_candidates[:top_k],
+        "ally_next_picks": top_ally,
         "enemy_next_picks": top_enemy,
+        "ally_board_souls": ally_board_souls,
+        "enemy_board_souls": enemy_board_souls,
         "meta": {
             "sample_count_val": champ.n_val if champ else total_matches,
             "sample_count_seq": champ.n_seq if champ else 0,

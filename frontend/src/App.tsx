@@ -8,6 +8,7 @@ import {
   History,
   Lock,
   Moon,
+  NotebookPen,
   RefreshCw,
   Search,
   Settings,
@@ -20,6 +21,7 @@ import { SettingsDrawer } from "./components/SettingsDrawer";
 import { AbbreviationsPage } from "./pages/AbbreviationsPage";
 import { BattleSearchPage } from "./pages/BattleSearchPage";
 import { DataSyncPage } from "./pages/DataSyncPage";
+import { DraftNotesPage } from "./pages/DraftNotesPage";
 import { HotLineupsPage } from "./pages/HotLineupsPage";
 import { LiveRecognitionPage } from "./pages/LiveRecognitionPage";
 import { LogsPage } from "./pages/LogsPage";
@@ -51,6 +53,7 @@ const DEFAULT_SETTINGS: AppSettings = {
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ReactNode; adminOnly?: boolean }> = [
   { id: "live", label: "实时识别", icon: <Eye size={14} /> },
   { id: "history", label: "对局历史", icon: <History size={14} /> },
+  { id: "notes", label: "导图笔记", icon: <NotebookPen size={14} /> },
   { id: "search", label: "战报搜索", icon: <Search size={14} /> },
   { id: "hot_lineups", label: "热门阵容", icon: <Flame size={14} /> },
   { id: "aliases", label: "式神录", icon: <BookOpen size={14} /> },
@@ -58,7 +61,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ReactNode; admin
   { id: "logs", label: "日志", icon: <FileText size={14} />, adminOnly: true },
 ];
 
-const VALID_TABS: NavTab[] = ["live", "history", "search", "hot_lineups", "aliases", "sync", "logs"];
+const VALID_TABS: NavTab[] = ["live", "history", "notes", "search", "hot_lineups", "aliases", "sync", "logs"];
 
 function readInitialTab(): NavTab {
   try {
@@ -273,7 +276,8 @@ export const App: React.FC = () => {
 
       {/* Main Content */}
       <main className="main-container">
-        {tab === "live" && (
+        {/* Keep LiveRecognitionPage mounted across tab switches so MuMu connection & PiP stay alive */}
+        <div style={{ display: tab === "live" ? "block" : "none" }}>
           <LiveRecognitionPage
             shikigamiList={shikigamiList}
             settings={settings}
@@ -281,8 +285,13 @@ export const App: React.FC = () => {
             onNavigateSync={() => setTab("sync")}
             onLiveStatusChange={() => {}}
           />
+        </div>
+        {tab === "history" && (
+          <MatchHistoryPage
+            shikigamiList={shikigamiList}
+            onNavigateLive={() => setTab("live")}
+          />
         )}
-        {tab === "history" && <MatchHistoryPage onNavigateLive={() => setTab("live")} />}
         {tab === "search" && (
           <BattleSearchPage
             key={`search-${searchSourceFilter}`}
@@ -291,6 +300,7 @@ export const App: React.FC = () => {
           />
         )}
         {tab === "hot_lineups" && <HotLineupsPage isAdmin={isAdmin} />}
+        {tab === "notes" && <DraftNotesPage shikigamiList={shikigamiList} />}
         {tab === "aliases" && (
           <AbbreviationsPage
             shikigamiList={shikigamiList}
